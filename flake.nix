@@ -50,6 +50,24 @@
         in
         {
           checks = lib.optionalAttrs (system == "x86_64-linux") suite.checks;
+          ciChecks = lib.optionalAttrs (system == "x86_64-linux") (
+            lib.getAttrs [
+              "lru-health"
+              "spl-reap"
+              "arc-lru"
+              "arc-lru-lts"
+              "arc-lru-memcg"
+              "arc-lru-l2arc"
+              "arc-lru-raidz"
+              "arc-lru-crypt"
+              "arc-lru-deadlock"
+              "bclone-eio"
+              "zpl-readahead-deadlock"
+              "zpl-readahead-bytes"
+              "zpl-readahead-subpage"
+              "zpl-readahead-zeropage"
+            ] suite.checks
+          );
           legacyPackages = lib.optionalAttrs (system == "x86_64-linux") {
             inherit (suite) variants;
           };

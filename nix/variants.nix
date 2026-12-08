@@ -21,23 +21,23 @@ let
       [
         {
           rev = "a0411f54d70623ef381069ce02228ea0178f012d";
-          hash = "sha256-uucidB/jqPEsKjwg1PdHpjBD6QfQW6IWxdV8wqT/e4k=";
+          hash = "sha256-Gtbj73mIlO1TyOLrDUNMBS2Uv9jS21JUJE5x0Zz1h80=";
         }
         {
           rev = "a43998ce267dc5446ddc9b889ad0e66c5fd24b94";
-          hash = "sha256-LfcbP/uksyyf0qsUGtURuG3tN2rueKb8o5zaR5YoOG8=";
+          hash = "sha256-14EJg8e04QMhl8T2cJgJG2RZjJsZfLcXNGXfCrivRd0=";
         }
         {
           rev = "6cfcaca86117e4d4f7feeb48c03b66fdb607ef2f";
-          hash = "sha256-o3qtlsdRNwecUAndk3deJ0oG3lGeePUAQhMVB/C2M8c=";
+          hash = "sha256-pn/rZdTzlSVNyEjWhQDeRUWW7jravAWiR79B4YiGmEs=";
         }
         {
           rev = "e75711679e7b2bd8b81ed2b3622130b1741e727d";
-          hash = "sha256-QwHK6k9UKyGfcEBpeat1/GQKxR+ZMrtozQXG2mediKQ=";
+          hash = "sha256-4/MLbYQIV/SJEckUHLjh/jBWYhIRk9nU3lNfHRFUb2w=";
         }
         {
           rev = "8e0cdae6fa7651c13efe3b94f1000204b9ea6943";
-          hash = "sha256-/QG8ayQDbXAV8hkm3IIP+yVPycBlQoo8QSI7U1zBekc=";
+          hash = "sha256-R31Jy6drV1XYueAKWN5IcProZlBItN1eNjSexsjpYsk=";
         }
       ];
 
