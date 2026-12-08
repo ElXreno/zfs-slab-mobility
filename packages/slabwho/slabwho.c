@@ -33,6 +33,7 @@
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 #include <linux/vmalloc.h>
 
 static unsigned int hostage_max = 64;
@@ -318,7 +319,7 @@ static bool layout_is_sane(void)
 	return ok;
 }
 
-#ifdef CONFIG_MEM_ALLOC_PROFILING
+#if defined(CONFIG_MEM_ALLOC_PROFILING) && LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
 
 static int by_objects(const void *a, const void *b)
 {
@@ -735,6 +736,7 @@ static void *slabwho_next(struct seq_file *s, void *v, loff_t *pos)
  * tolerant read per object rather than per page, so it must never ride along
  * with the cache table that a monitor refreshes twice a second.
  */
+#if defined(CONFIG_MEM_ALLOC_PROFILING) && LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
 static void *sites_start(struct seq_file *s, loff_t *pos)
 {
 	mutex_lock(&walk_lock);
@@ -771,6 +773,7 @@ static int sites_show(struct seq_file *s, void *v)
 		   cache_name_of(si->cache), si->name, si->file, si->line);
 	return 0;
 }
+#endif
 
 static void slabwho_stop(struct seq_file *s, void *v)
 {
@@ -805,12 +808,14 @@ static const struct seq_operations slabwho_ops = {
 	.show = slabwho_show,
 };
 
+#if defined(CONFIG_MEM_ALLOC_PROFILING) && LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
 static const struct seq_operations sites_ops = {
 	.start = sites_start,
 	.next = sites_next,
 	.stop = slabwho_stop,
 	.show = sites_show,
 };
+#endif
 
 static int __init slabwho_init(void)
 {
@@ -826,7 +831,7 @@ static int __init slabwho_init(void)
 		return -ENOMEM;
 	}
 
-#ifdef CONFIG_MEM_ALLOC_PROFILING
+#if defined(CONFIG_MEM_ALLOC_PROFILING) && LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
 	/* Optional: without them the cache table still works, unattributed. */
 	hostage_pfns = vzalloc(array_size(MAX_HOSTAGE, sizeof(*hostage_pfns)));
 	site_stats = vzalloc(array_size(MAX_SITES, sizeof(*site_stats)));

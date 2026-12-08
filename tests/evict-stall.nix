@@ -48,7 +48,7 @@ in
         map
           (size: {
             inherit size;
-            driveConfig.driveExtraOpts.cache = "none";
+            driveConfig.driveExtraOpts.cache = "unsafe";
           })
           [
             32768
@@ -113,6 +113,7 @@ in
         "compact_stall", "compact_fail", "compact_success", "compact_daemon_wake",
         "compact_isolated", "compact_migrate_scanned", "pgmigrate_success", "pgmigrate_fail",
         "thp_split_page", "allocstall_normal", "allocstall_movable", "pgscan_kswapd", "pgscan_direct",
+        "nr_kernel_file_pages",
     )
 
     def kstat(kind):
@@ -346,6 +347,4 @@ in
         assert not stuck, f"{len(stuck)} tasks sat in ARC eviction for longer than ${toString stall} s"
   '';
 }).overrideTestDerivation
-  (_: {
-    allowSubstitutes = false;
-  })
+  ((import ./_vm.nix).ramTest { minShmMB = 40960; })

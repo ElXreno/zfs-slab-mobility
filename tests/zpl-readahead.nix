@@ -41,7 +41,12 @@ in
     virtualisation = {
       memorySize = memoryMB;
       inherit cores;
-      emptyDiskImages = [ 4096 ];
+      emptyDiskImages = [
+        {
+          size = 4096;
+          driveConfig.driveExtraOpts.cache = "unsafe";
+        }
+      ];
     };
 
     boot = {
@@ -268,6 +273,4 @@ in
         assert not wrong, f"the mapping read other bytes than read() in {wrong}"
   '';
 }).overrideTestDerivation
-  (_: {
-    allowSubstitutes = false;
-  })
+  ((import ./_vm.nix).ramTest { })

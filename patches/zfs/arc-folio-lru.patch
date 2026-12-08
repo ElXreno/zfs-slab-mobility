@@ -1,77 +1,60 @@
-From 005b80b8c7840b00c7014d1a0ba9a4a1c3836e05 Mon Sep 17 00:00:00 2001
+From ff6eda008df904aad53eb2eb830def31ab945308 Mon Sep 17 00:00:00 2001
 From: ElXreno <elxreno@gmail.com>
-Date: Sun, 6 Sep 2026 01:56:17 +0300
-Subject: [PATCH] abd: keep clean ARC buffers as folios in the page cache
+Date: Tue, 8 Dec 2026 01:18:16 +0300
+Subject: [PATCH] abd: keep clean ARC buffers as folios in the Linux page cache
 
-A scatter ABD's chunks are folios from allocation. Once the buffer holding
-them is final, hashed and with no io on it, they are added to the page cache
-of one anonymous inode, so the kernel ages them next to everything else it
-caches, takes them back through release_folio when memory is short and moves
-them through migrate_folio when it compacts. The abd_t sits in each folio's
-private word; the mapping owns one reference per page and the private word
-one more, and anyone who needs a page for a while, an iterator or a bio,
-takes a reference through abd_sg_grab(), which is what stops a chunk from
-being moved or reclaimed underneath them: both kernel paths refuse a folio
-whose count is not exactly what they expect.
+Keep clean scatter ARC buffers as movable page-cache folios on hidden
+per-order anonymous inodes so Linux MGLRU/LRU reclaims and compacts ARC
+memory alongside normal file cache and reflects it in MemAvailable.
 
-Reclaim reaches the owner through a pair of callbacks: lock it, then ask it
-to give the buffer up. The ARC answers with the hash lock and arc_evict_hdr(),
-after the same checks the eviction thread makes. Its free path recognises
-the folio the reclaimer holds locked and only detaches it, leaving removal
-and freeing to the kernel. Locks nest owner, abd_mtx, folio; reclaim and
-migration arrive holding the folio lock and only ever try the other two.
-
-Joined buffers are read only until freed, which is what makes the copy in
-migration trivially consistent; the writers in abd.c assert it. Clean bytes
-held this way stay offered to the ARC shrinker as well: a kernel may keep
-clean file pages out of reclaim altogether, as xanmod's working set
-protection does below its floor, and an ARC that relied on the LRU alone
-would then keep its whole target while the machine starved around it. The
-single chunk linear shortcut is gone on this backend because a cached
-address would go stale when the folio moved.
-
-Folios join as active. The mapping is a kernel file, so they sit in the root
-memcg, and on the multi-gen LRU an inactive file folio lands in the oldest
-generation of its lruvec. A root whose oldest generation every new buffer
-refills never needs aging, so it never leaves the old half of the memcg LRU,
-and global reclaim, which walks only that half and stops once it has enough,
-would take from the ARC every time and never reach a stale cache in any other
-cgroup. A hit touches both buffers of an encrypted header: evicting either
-frees the pair, so a raw copy left cold would take the hot one with it.
-
-Needs filemap_add_folio_active and filemap_remove_folio exported to a CDDL
-module; configure falls back to the stock backend where they are not.
+This implementation requires no Linux kernel patches and uses only
+CDDL-compatible EXPORT_SYMBOL primitives across Linux 6.12 LTS and 7.3:
+- Uses add_to_page_cache_lru() with folio_set_referenced() and
+  folio_mark_accessed() instead of custom filemap_add_folio_active().
+- Uses folio_detach_private() and generic_error_remove_folio() instead of
+  GPL-only filemap_remove_folio().
+- Uses one anonymous inode and struct ida per folio order (0..MAX_PAGECACHE_ORDER)
+  with aligned indices (id << order) freed in a_ops->free_folio, keeping
+  xarray radix_tree_node usage bounded under high churn.
+- Calls mapping_set_folio_order_range(mapping, o, o) and clears reclaim
+  flags from mapping GFP mask so __folio_split() fails fast with -EINVAL
+  without creating order-0 orphan folios, while abd_lru_release_folio()
+  still permits GFP_NOIO/PF_MEMALLOC_NOIO reclaim and refuses only
+  non-reclaim callers (!(gfp & __GFP_RECLAIM)).
+- Prelocks all header buffers (b_pabd and b_rabd) with trylock before
+  eviction and uses multilist_sublist_trylock_obj() to avoid reclaim
+  deadlocks and eviction stalls under compaction.
+- Adds autoconf probes for HAVE_ARC_LRU, HAVE_AS_KERNEL_FILE,
+  HAVE_MAPPING_SET_FOLIO_ORDER_RANGE, and HAVE_FOLIO_TRY_GET (falling
+  back to atomic_add_unless on Linux 6.12 PREEMPT_RCU where
+  folio_try_get pulls in GPL-only __rcu_read_lock).
+- Exposes module parameter zfs_abd_lru_enable (default 1) as a runtime
+  kill switch.
 ---
- config/kernel-arc-lru.m4          |  89 +++
+ config/kernel-arc-lru.m4          | 151 +++++
  config/kernel.m4                  |   2 +
  include/os/linux/zfs/sys/abd_os.h |   9 +
- include/sys/abd.h                 |  20 +
+ include/sys/abd.h                 |  15 +
  include/sys/abd_impl.h            |   4 +
- include/sys/arc_impl.h            |  14 +
+ include/sys/arc_impl.h            |  10 +
  include/sys/multilist.h           |   1 +
- lib/libzpool/abd_os.c             |  31 +
- module/os/freebsd/zfs/abd_os.c    |  31 +
- module/os/linux/zfs/abd_os.c      | 902 +++++++++++++++++++++++++++++-
- module/os/linux/zfs/vdev_disk.c   |  23 +
- module/zfs/abd.c                  |  12 +-
- module/zfs/arc.c                  | 161 +++++-
- module/zfs/multilist.c            |  10 +
- 14 files changed, 1306 insertions(+), 3 deletions(-)
+ lib/libzpool/abd_os.c             |  31 ++
+ module/os/freebsd/zfs/abd_os.c    |  31 ++
+ module/os/linux/zfs/abd_os.c      | 877 +++++++++++++++++++++++++++++-
+ module/os/linux/zfs/vdev_disk.c   |  22 +
+ module/zfs/abd.c                  |   8 +-
+ module/zfs/arc.c                  | 186 ++++++-
+ module/zfs/multilist.c            |  13 +
+ 14 files changed, 1355 insertions(+), 5 deletions(-)
  create mode 100644 config/kernel-arc-lru.m4
 
 diff --git a/config/kernel-arc-lru.m4 b/config/kernel-arc-lru.m4
 new file mode 100644
-index 0000000..a71f794
+index 0000000..44a9e2d
 --- /dev/null
 +++ b/config/kernel-arc-lru.m4
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,151 @@
 +dnl # SPDX-License-Identifier: CDDL-1.0
-+dnl #
-+dnl # The folio backed scatter ABD keeps clean ARC buffers in the page cache
-+dnl # of an anonymous inode, reclaimed through release_folio and moved through
-+dnl # migrate_folio. Everything it calls has to be exported to a CDDL module,
-+dnl # which for filemap_add_folio_active and filemap_remove_folio means a
-+dnl # kernel carrying the export patch.
 +dnl #
 +m4_pattern_allow([AS_KERNEL_FILE])
 +
@@ -83,11 +66,18 @@ index 0000000..a71f794
 +		#include <linux/pagemap.h>
 +		#include <linux/migrate.h>
 +		#include <linux/swap.h>
++		#include <linux/idr.h>
 +
 +		static bool test_release(struct folio *folio, gfp_t gfp)
 +		{
++			(void) gfp;
 +			return (folio_ref_count(folio) ==
 +			    folio_nr_pages(folio) + 2);
++		}
++
++		static void test_free_folio(struct folio *folio)
++		{
++			(void) folio;
 +		}
 +
 +		static int test_migrate(struct address_space *mapping,
@@ -105,6 +95,7 @@ index 0000000..a71f794
 +		static const struct address_space_operations test_aops = {
 +			.release_folio = test_release,
 +			.migrate_folio = test_migrate,
++			.free_folio = test_free_folio,
 +			.dirty_folio = noop_dirty_folio,
 +		};
 +
@@ -124,23 +115,56 @@ index 0000000..a71f794
 +		int count = 0;
 +		struct inode *inode;
 +		struct folio *folio = folio_alloc(GFP_KERNEL, 0);
++		struct ida ida;
++		int id;
 +
 +		(void) register_filesystem(&test_fs_type);
 +		(void) simple_pin_fs(&test_fs_type, &mnt, &count);
 +		inode = alloc_anon_inode(mnt->mnt_sb);
++		inode->i_mode = S_IFREG | S_IRUSR | S_IWUSR;
 +		inode->i_mapping->a_ops = &test_aops;
 +		mapping_set_large_folios(inode->i_mapping);
 +		mapping_clear_unevictable(inode->i_mapping);
 +		mapping_set_exiting(inode->i_mapping);
-+		set_bit(AS_KERNEL_FILE, &inode->i_mapping->flags);
++		mapping_set_gfp_mask(inode->i_mapping,
++		    mapping_gfp_mask(inode->i_mapping) & ~(__GFP_RECLAIM | __GFP_IO | __GFP_FS));
++		ida_init(&ida);
++		id = ida_alloc_max(&ida, INT_MAX, GFP_NOIO);
 +		folio_change_private(folio, inode);
-+		(void) filemap_add_folio_active(inode->i_mapping, folio,
++		folio_set_referenced(folio);
++		(void) add_to_page_cache_lru(&folio->page, inode->i_mapping,
 +		    (pgoff_t)MAX_PAGECACHE_ORDER, GFP_NOIO);
++		folio_clear_referenced(folio);
 +		folio_mark_accessed(folio);
-+		filemap_remove_folio(folio);
++		(void) generic_error_remove_folio(inode->i_mapping, folio);
++		(void) migrate_folio(inode->i_mapping, folio, folio,
++		    MIGRATE_ASYNC);
++		ida_free(&ida, id);
++		ida_destroy(&ida);
 +		iput(inode);
 +		simple_release_fs(&mnt, &count);
 +		unregister_filesystem(&test_fs_type);
++	], [], [ZFS_META_LICENSE])
++
++	ZFS_LINUX_TEST_SRC([arc_lru_kernel_file], [
++		#include <linux/pagemap.h>
++	], [
++		struct address_space *mapping = NULL;
++		set_bit(AS_KERNEL_FILE, &mapping->flags);
++	])
++
++	ZFS_LINUX_TEST_SRC([arc_lru_order_range], [
++		#include <linux/pagemap.h>
++	], [
++		struct address_space *mapping = NULL;
++		mapping_set_folio_order_range(mapping, 1, 1);
++	])
++
++	ZFS_LINUX_TEST_SRC([arc_lru_folio_try_get], [
++		#include <linux/mm.h>
++	], [
++		struct folio *folio = NULL;
++		(void) folio_try_get(folio);
 +	], [], [ZFS_META_LICENSE])
 +])
 +
@@ -150,6 +174,33 @@ index 0000000..a71f794
 +		AC_MSG_RESULT(yes)
 +		AC_DEFINE(HAVE_ARC_LRU, 1,
 +		    [page cache primitives for ARC folios are exported])
++	], [
++		AC_MSG_RESULT(no)
++	])
++
++	AC_MSG_CHECKING([whether AS_KERNEL_FILE is available])
++	ZFS_LINUX_TEST_RESULT([arc_lru_kernel_file], [
++		AC_MSG_RESULT(yes)
++		AC_DEFINE(HAVE_AS_KERNEL_FILE, 1,
++		    [AS_KERNEL_FILE mapping flag is available])
++	], [
++		AC_MSG_RESULT(no)
++	])
++
++	AC_MSG_CHECKING([whether mapping_set_folio_order_range() is available])
++	ZFS_LINUX_TEST_RESULT([arc_lru_order_range], [
++		AC_MSG_RESULT(yes)
++		AC_DEFINE(HAVE_MAPPING_SET_FOLIO_ORDER_RANGE, 1,
++		    [mapping_set_folio_order_range() is available])
++	], [
++		AC_MSG_RESULT(no)
++	])
++
++	AC_MSG_CHECKING([whether folio_try_get() is CDDL-compatible])
++	ZFS_LINUX_TEST_RESULT([arc_lru_folio_try_get_license], [
++		AC_MSG_RESULT(yes)
++		AC_DEFINE(HAVE_FOLIO_TRY_GET, 1,
++		    [folio_try_get() is CDDL-compatible])
 +	], [
 +		AC_MSG_RESULT(no)
 +	])
@@ -207,21 +258,16 @@ index e214012..2def082 100644
  }
  #endif
 diff --git a/include/sys/abd.h b/include/sys/abd.h
-index 41cdb26..5fa02ae 100644
+index 41cdb26..1ce3480 100644
 --- a/include/sys/abd.h
 +++ b/include/sys/abd.h
-@@ -31,6 +31,19 @@
+@@ -31,6 +31,14 @@
  #include <sys/debug.h>
  #include <sys/zfs_refcount.h>
  #include <sys/uio.h>
 +
 +struct abd;
 +
-+/*
-+ * How the owner of a scatter ABD is reached when the kernel wants one of its
-+ * pages back: lock the owner (NULL if it is busy), then ask it to give the
-+ * buffer up. Both run with the ABD's own mutex held.
-+ */
 +typedef struct abd_lru_ops {
 +	kmutex_t *(*lru_lock)(void *);
 +	boolean_t (*lru_evict)(void *, struct abd *);
@@ -230,16 +276,16 @@ index 41cdb26..5fa02ae 100644
  #include <sys/abd_os.h>
  
  #ifdef __cplusplus
-@@ -48,6 +61,8 @@ typedef enum abd_flags {
+@@ -48,6 +56,8 @@ typedef enum abd_flags {
  	ABD_FLAG_GANG_FREE	= 1 << 7, /* gang ABD is responsible for mem */
  	ABD_FLAG_ALLOCD		= 1 << 8, /* we allocated the abd_t */
  	ABD_FLAG_FROM_PAGES	= 1 << 9, /* does not own pages */
-+	ABD_FLAG_LRU		= 1 << 10, /* pages sit in the kernel page cache */
-+	ABD_FLAG_PRELOCKED	= 1 << 11, /* every chunk locked by this task */
++	ABD_FLAG_LRU		= 1 << 10,
++	ABD_FLAG_PRELOCKED	= 1 << 11,
  } abd_flags_t;
  
  typedef struct abd {
-@@ -97,6 +112,11 @@ abd_t *abd_get_zeros(size_t);
+@@ -97,6 +107,11 @@ abd_t *abd_get_zeros(size_t);
  abd_t *abd_get_from_buf(void *, size_t);
  abd_t *abd_get_from_buf_struct(abd_t *, void *, size_t);
  void abd_cache_reap_now(void);
@@ -252,7 +298,7 @@ index 41cdb26..5fa02ae 100644
  /*
   * Conversion to and from a normal buffer
 diff --git a/include/sys/abd_impl.h b/include/sys/abd_impl.h
-index 6cf0984..999a849 100644
+index 6cf0984..4597588 100644
 --- a/include/sys/abd_impl.h
 +++ b/include/sys/abd_impl.h
 @@ -44,6 +44,7 @@ typedef enum abd_stats_op {
@@ -268,32 +314,28 @@ index 6cf0984..999a849 100644
  	struct scatterlist *iter_sg;	/* current sg */
  #endif
 +#if defined(__linux__) && defined(_KERNEL)
-+	struct folio	*iter_folio;	/* reference held across a map */
++	struct folio	*iter_folio;
 +#endif
  };
  
  extern abd_t *abd_zero_scatter;
 diff --git a/include/sys/arc_impl.h b/include/sys/arc_impl.h
-index bbc67b2..7c1c9a1 100644
+index fc81231..0531e38 100644
 --- a/include/sys/arc_impl.h
 +++ b/include/sys/arc_impl.h
-@@ -585,6 +585,15 @@ typedef struct arc_stats {
- 	 * rather than as a first-match, because a header commonly hits more
- 	 * than one at once and the overlap is the interesting part.
- 	 */
-+	/*
-+	 * Buffers the kernel took back through the page cache LRU, and the
-+	 * times it asked for one that could not go.
-+	 */
+@@ -577,6 +577,11 @@ typedef struct arc_stats {
+ 	kstat_named_t arcstat_evict_l2_eligible_mru;
+ 	kstat_named_t arcstat_evict_l2_ineligible;
+ 	kstat_named_t arcstat_evict_l2_skip;
 +	kstat_named_t arcstat_lru_evict;
 +	kstat_named_t arcstat_lru_evict_bytes;
 +	kstat_named_t arcstat_lru_evict_skip;
 +	kstat_named_t arcstat_lru_evict_held;
 +	kstat_named_t arcstat_lru_evict_busy;
- 	kstat_named_t arcstat_move_relocated;
- 	kstat_named_t arcstat_move_not_live;
- 	kstat_named_t arcstat_move_raced;
-@@ -964,6 +973,11 @@ typedef struct arc_sums {
+ 	kstat_named_t arcstat_hash_elements;
+ 	kstat_named_t arcstat_hash_elements_max;
+ 	kstat_named_t arcstat_hash_collisions;
+@@ -945,6 +950,11 @@ typedef struct arc_sums {
  	wmsum_t arcstat_evict_l2_eligible_mru;
  	wmsum_t arcstat_evict_l2_ineligible;
  	wmsum_t arcstat_evict_l2_skip;
@@ -302,18 +344,18 @@ index bbc67b2..7c1c9a1 100644
 +	wmsum_t arcstat_lru_evict_skip;
 +	wmsum_t arcstat_lru_evict_held;
 +	wmsum_t arcstat_lru_evict_busy;
- 	wmsum_t arcstat_move_relocated;
- 	wmsum_t arcstat_move_not_live;
- 	wmsum_t arcstat_move_raced;
+ 	wmsum_t arcstat_hash_elements;
+ 	wmsum_t arcstat_hash_collisions;
+ 	wmsum_t arcstat_hash_chains;
 diff --git a/include/sys/multilist.h b/include/sys/multilist.h
-index c859a87..24f7e79 100644
+index 2ffdcf8..c859a87 100644
 --- a/include/sys/multilist.h
 +++ b/include/sys/multilist.h
-@@ -87,6 +87,7 @@ void multilist_sublist_lock(multilist_sublist_t *);
+@@ -86,6 +86,7 @@ unsigned int multilist_get_random_index(multilist_t *);
+ void multilist_sublist_lock(multilist_sublist_t *);
  multilist_sublist_t *multilist_sublist_lock_idx(multilist_t *, unsigned int);
  multilist_sublist_t *multilist_sublist_lock_obj(multilist_t *, void *);
- multilist_sublist_t *multilist_sublist_trylock_obj(multilist_t *, void *);
-+boolean_t multilist_sublist_held_obj(multilist_t *, void *);
++multilist_sublist_t *multilist_sublist_trylock_obj(multilist_t *, void *);
  void multilist_sublist_unlock(multilist_sublist_t *);
  
  void multilist_sublist_insert_head(multilist_sublist_t *, void *);
@@ -402,10 +444,10 @@ index 4bf487c..afbbefe 100644
   * Borrow a raw buffer from an ABD without copying the contents of the ABD
   * into the buffer. If the ABD is scattered, this will alloate a raw buffer
 diff --git a/module/os/linux/zfs/abd_os.c b/module/os/linux/zfs/abd_os.c
-index 8ecdb25..4471211 100644
+index 8ecdb25..5a847f7 100644
 --- a/module/os/linux/zfs/abd_os.c
 +++ b/module/os/linux/zfs/abd_os.c
-@@ -64,6 +64,14 @@
+@@ -64,6 +64,15 @@
  #include <linux/mm_compat.h>
  #include <linux/scatterlist.h>
  #include <linux/version.h>
@@ -416,18 +458,15 @@ index 8ecdb25..4471211 100644
 +#include <linux/pagemap.h>
 +#include <linux/migrate.h>
 +#include <linux/swap.h>
++#include <linux/idr.h>
 +#endif
  
  #if defined(MAX_ORDER)
  #define	ABD_MAX_ORDER	(MAX_ORDER)
-@@ -71,6 +79,14 @@
+@@ -71,6 +80,10 @@
  #define	ABD_MAX_ORDER	(MAX_PAGE_ORDER)
  #endif
  
-+/*
-+ * Scatter chunks as folios the kernel can reclaim and move, see the ARC LRU
-+ * section below. Needs the private word, so 64 bit only.
-+ */
 +#if defined(HAVE_ARC_LRU) && !defined(CONFIG_HIGHMEM) && defined(_LP64)
 +#define	ABD_LRU
 +#endif
@@ -435,7 +474,7 @@ index 8ecdb25..4471211 100644
  typedef struct abd_stats {
  	kstat_named_t abdstat_struct_size;
  	kstat_named_t abdstat_linear_cnt;
-@@ -83,6 +99,19 @@ typedef struct abd_stats {
+@@ -83,6 +96,19 @@ typedef struct abd_stats {
  	kstat_named_t abdstat_scatter_page_multi_zone;
  	kstat_named_t abdstat_scatter_page_alloc_retry;
  	kstat_named_t abdstat_scatter_sg_table_retry;
@@ -455,23 +494,19 @@ index 8ecdb25..4471211 100644
  } abd_stats_t;
  
  static abd_stats_t abd_stats = {
-@@ -137,6 +166,23 @@ static abd_stats_t abd_stats = {
+@@ -137,6 +163,19 @@ static abd_stats_t abd_stats = {
  	 *  allocate the sg table for an ABD.
  	 */
  	{ "scatter_sg_table_retry",		KSTAT_DATA_UINT64 },
-+	/* Scatter chunks currently in the page cache of the ARC inode. */
 +	{ "lru_folios",				KSTAT_DATA_UINT64 },
 +	{ "lru_bytes",				KSTAT_DATA_UINT64 },
 +	{ "lru_join",				KSTAT_DATA_UINT64 },
 +	{ "lru_join_fail",			KSTAT_DATA_UINT64 },
-+	/* Kernel reclaim asked for a chunk: given, busy, owner locked, owner said no. */
 +	{ "lru_release",			KSTAT_DATA_UINT64 },
 +	{ "lru_release_busy",			KSTAT_DATA_UINT64 },
 +	{ "lru_release_lock_miss",		KSTAT_DATA_UINT64 },
 +	{ "lru_release_refused",		KSTAT_DATA_UINT64 },
-+	/* A second buffer of the same owner could not be taken along. */
 +	{ "lru_prelock_busy",			KSTAT_DATA_UINT64 },
-+	/* Compaction asked to move a chunk: moved, or refused for its references. */
 +	{ "page_isolate_asked",			KSTAT_DATA_UINT64 },
 +	{ "page_migrated",			KSTAT_DATA_UINT64 },
 +	{ "page_migrate_busy",			KSTAT_DATA_UINT64 },
@@ -479,7 +514,7 @@ index 8ecdb25..4471211 100644
  };
  
  static struct {
-@@ -151,6 +197,19 @@ static struct {
+@@ -151,6 +190,19 @@ static struct {
  	wmsum_t abdstat_scatter_page_multi_zone;
  	wmsum_t abdstat_scatter_page_alloc_retry;
  	wmsum_t abdstat_scatter_sg_table_retry;
@@ -499,19 +534,15 @@ index 8ecdb25..4471211 100644
  } abd_sums;
  
  #define	abd_for_each_sg(abd, sg, n, i)	\
-@@ -255,7 +314,105 @@ abd_unmark_zfs_page(struct page *page)
+@@ -255,7 +307,102 @@ abd_unmark_zfs_page(struct page *page)
  #define	abd_unmark_zfs_page(page)
  #endif /* _LP64 */
  
 -#ifndef CONFIG_HIGHMEM
 +#ifdef ABD_LRU
 +
-+/*
-+ * Same placement policy as below, but every chunk is a folio no larger than
-+ * the page cache accepts, allocated movable because once the buffer is clean
-+ * the kernel is allowed to move it. A single chunk stays a scatter ABD: a
-+ * cached linear address would go stale the moment the folio moved.
-+ */
++static int zfs_abd_lru_enable = 1;
++
 +void
 +abd_alloc_chunks(abd_t *abd, size_t size)
 +{
@@ -519,7 +550,8 @@ index 8ecdb25..4471211 100644
 +	struct sg_table table;
 +	struct scatterlist *sg;
 +	struct folio *folio, *tmp_folio = NULL;
-+	gfp_t gfp = __GFP_MOVABLE | __GFP_NOWARN | GFP_NOIO;
++	gfp_t gfp = (zfs_abd_lru_enable ? __GFP_MOVABLE : __GFP_RECLAIMABLE) |
++	    __GFP_NOWARN | GFP_NOIO;
 +	gfp_t gfp_comp = (gfp | __GFP_NORETRY) & ~__GFP_RECLAIM;
 +	unsigned int max_order = MIN(zfs_abd_scatter_max_order,
 +	    MAX_PAGECACHE_ORDER);
@@ -541,8 +573,8 @@ index 8ecdb25..4471211 100644
 +		if (nid == NUMA_NO_NODE)
 +			folio = folio_alloc(order ? gfp_comp : gfp, order);
 +		else
-+			folio = __folio_alloc_node(order ? gfp_comp : gfp, order,
-+			    nid);
++			folio = __folio_alloc_node(order ? gfp_comp : gfp,
++			    order, nid);
 +		if (folio == NULL) {
 +			if (order == 0) {
 +				ABDSTAT_BUMP(abdstat_scatter_page_alloc_retry);
@@ -606,37 +638,22 @@ index 8ecdb25..4471211 100644
  
  /*
   * The goal is to minimize fragmentation by preferentially populating ABDs
-@@ -424,6 +581,644 @@ abd_alloc_chunks(abd_t *abd, size_t size)
+@@ -424,6 +571,638 @@ abd_alloc_chunks(abd_t *abd, size_t size)
  }
  #endif /* !CONFIG_HIGHMEM */
  
 +#ifdef ABD_LRU
 +
-+/*
-+ * ARC LRU: the chunks of a clean ARC buffer sit in the page cache of one
-+ * anonymous inode, so the kernel ages them next to everything else it caches,
-+ * takes them back through release_folio when it is short of memory and moves
-+ * them through migrate_folio when it compacts.
-+ *
-+ * A joined folio holds the abd_t in its private word; the mapping then owns one
-+ * reference per page and the private word one more, the allocation reference
-+ * is dropped. Anyone who needs the page for a while, an iterator or a bio,
-+ * takes a reference through abd_sg_grab(), which is what keeps a chunk from
-+ * being moved or given back under them: both kernel paths refuse a folio whose
-+ * count is not exactly what they expect.
-+ *
-+ * Locks, outermost first: the owner's lock, abd_mtx, folio lock. Reclaim and
-+ * migration arrive holding the folio lock and only ever try the other two, so
-+ * nothing waits in a circle.
-+ */
-+
-+#define	ABD_LRU_MAGIC	0x5a465341
++#define	ABD_LRU_MAGIC		0x5a465341
++#define	ABD_LRU_MAX_ORDERS	NR_PAGE_ORDERS
 +
 +static struct vfsmount *abd_lru_mnt;
 +static int abd_lru_mnt_count;
-+static struct inode *abd_lru_inode;
-+static struct address_space *abd_lru_mapping;
-+static atomic64_t abd_lru_next_index;
++static unsigned int abd_lru_nr_orders;
++static struct inode *abd_lru_inodes[ABD_LRU_MAX_ORDERS];
++static struct address_space *abd_lru_mappings[ABD_LRU_MAX_ORDERS];
++static struct ida abd_lru_idas[ABD_LRU_MAX_ORDERS];
++static boolean_t abd_lru_ready;
 +
 +static inline boolean_t
 +abd_is_lru(abd_t *abd)
@@ -644,11 +661,16 @@ index 8ecdb25..4471211 100644
 +	return ((abd->abd_flags & ABD_FLAG_LRU) != 0);
 +}
 +
-+/*
-+ * A reference on the folio behind an sg entry. Migration repoints the entry
-+ * once the copy is made, so the reference counts only if the entry still names
-+ * the folio it was taken on.
-+ */
++static inline bool
++abd_folio_try_get(struct folio *folio)
++{
++#ifdef HAVE_FOLIO_TRY_GET
++	return (folio_try_get(folio));
++#else
++	return (atomic_add_unless(&folio->_refcount, 1, 0));
++#endif
++}
++
 +static struct folio *
 +abd_sg_grab(struct scatterlist *sg)
 +{
@@ -656,7 +678,7 @@ index 8ecdb25..4471211 100644
 +		struct page *page = sg_page(sg);
 +		struct folio *folio = page_folio(page);
 +
-+		if (folio_try_get(folio)) {
++		if (abd_folio_try_get(folio)) {
 +			if (likely(sg_page(sg) == page))
 +				return (folio);
 +			folio_put(folio);
@@ -666,25 +688,23 @@ index 8ecdb25..4471211 100644
 +	}
 +}
 +
-+/*
-+ * Only a chunk of ours may be referenced: a bio also carries slab pages, which
-+ * the allocator keeps frozen at a count of zero, and a reference dropped on one
-+ * of those would free it. A chunk is recognised by the marker it gets when
-+ * allocated or by the mapping it joins.
-+ */
 +static boolean_t
 +abd_lru_own_page(struct page *page)
 +{
 +	struct folio *folio = page_folio(page);
++	unsigned int order;
 +
 +	if (folio_test_slab(folio) || !folio_test_private(folio))
 +		return (B_FALSE);
 +
-+	return (folio->mapping == abd_lru_mapping ||
-+	    folio_get_private(folio) == (void *)ABD_FILE_CACHE_PAGE);
++	order = folio_order(folio);
++	if (order < abd_lru_nr_orders && abd_lru_mappings[order] != NULL &&
++	    folio->mapping == abd_lru_mappings[order])
++		return (B_TRUE);
++
++	return (folio_get_private(folio) == (void *)ABD_FILE_CACHE_PAGE);
 +}
 +
-+/* For a page an iterator has already grabbed, so a plain reference is safe. */
 +void
 +abd_lru_hold_page(struct page *page)
 +{
@@ -699,21 +719,6 @@ index 8ecdb25..4471211 100644
 +		folio_put(page_folio(page));
 +}
 +
-+static pgoff_t
-+abd_lru_index(unsigned int order)
-+{
-+	uint64_t nr = 1ULL << order;
-+	uint64_t old, idx;
-+
-+	do {
-+		old = atomic64_read(&abd_lru_next_index);
-+		idx = P2ROUNDUP(old, nr);
-+	} while (atomic64_cmpxchg(&abd_lru_next_index, old, idx + nr) != old);
-+
-+	return ((pgoff_t)idx);
-+}
-+
-+/* Drops the lock and the reference the reclaimer took on the first n chunks. */
 +static void
 +abd_lru_unlock_siblings(abd_t *abd, struct folio *keep, int n)
 +{
@@ -730,13 +735,6 @@ index 8ecdb25..4471211 100644
 +	}
 +}
 +
-+/*
-+ * Whoever frees a buffer from inside reclaim may not wait for a folio lock:
-+ * the folios the caller already holds are unknown here, and one of them may
-+ * well be the next chunk. Debug builds keep the reclaiming tasks on a list so
-+ * that any path reaching the waiting branch is caught in the stand instead of
-+ * on a machine.
-+ */
 +#ifdef ZFS_DEBUG
 +#define	ABD_LRU_RECLAIMERS	64
 +static struct task_struct *abd_lru_reclaimers[ABD_LRU_RECLAIMERS];
@@ -797,11 +795,6 @@ index 8ecdb25..4471211 100644
 +#define	abd_lru_in_reclaim()	(B_FALSE)
 +#endif
 +
-+/*
-+ * Takes every chunk of a buffer the reclaimer is about to free along with the
-+ * one it was called on: an owner frees all of its buffers in one go, and by
-+ * then nothing may block. Refusing costs only the folio staying where it is.
-+ */
 +boolean_t
 +abd_lru_try_prelock(abd_t *abd)
 +{
@@ -837,14 +830,13 @@ index 8ecdb25..4471211 100644
 +	return (B_TRUE);
 +}
 +
-+/* Undoes a prelock the owner ended up not freeing. */
 +void
 +abd_lru_prelock_release(abd_t *abd)
 +{
-+	if (abd == NULL || !(abd->abd_flags & ABD_FLAG_PRELOCKED))
++	if (abd == NULL || !MUTEX_HELD(&abd->abd_mtx) ||
++	    !(abd->abd_flags & ABD_FLAG_PRELOCKED))
 +		return;
 +
-+	ASSERT(MUTEX_HELD(&abd->abd_mtx));
 +	abd->abd_flags &= ~ABD_FLAG_PRELOCKED;
 +	abd_lru_unlock_siblings(abd, NULL, ABD_SCATTER(abd).abd_nents);
 +	mutex_exit(&abd->abd_mtx);
@@ -862,9 +854,11 @@ index 8ecdb25..4471211 100644
 +
 +	ASSERT(folio_test_locked(folio));
 +
-+	(void) gfp;
 +	if (abd == NULL)
 +		return (true);
++
++	if (!(gfp & __GFP_RECLAIM))
++		return (false);
 +
 +	if (folio_ref_count(folio) != folio_nr_pages(folio) + 2) {
 +		ABDSTAT_BUMP(abdstat_lru_release_busy);
@@ -886,12 +880,6 @@ index 8ecdb25..4471211 100644
 +		return (false);
 +	}
 +
-+	/*
-+	 * Every other chunk of the ABD is taken here, referenced and locked,
-+	 * with a try: the caller can be a migration batch that already holds
-+	 * some of them, and a free path that waited for a lock held by the task
-+	 * it runs in would never return.
-+	 */
 +	abd_for_each_sg(abd, sg, ABD_SCATTER(abd).abd_nents, i) {
 +		struct folio *sib = abd_sg_grab(sg);
 +		boolean_t taken = B_FALSE;
@@ -915,13 +903,6 @@ index 8ecdb25..4471211 100644
 +		return (false);
 +	}
 +
-+	/*
-+	 * The owner frees the whole ABD. Its free path leaves this folio to
-+	 * the reclaimer, unlocks the others and releases abd_mtx on the way
-+	 * out, because the mutex dies with the ABD; afterwards only the folio
-+	 * may be looked at, and its private word says whether the ABD is
-+	 * still there.
-+	 */
 +	ABD_SCATTER(abd).abd_reclaiming = folio;
 +	abd->abd_flags |= ABD_FLAG_PRELOCKED;
 +	abd_lru_reclaim_enter();
@@ -942,6 +923,15 @@ index 8ecdb25..4471211 100644
 +	return (true);
 +}
 +
++static void
++abd_lru_free_folio(struct folio *folio)
++{
++	unsigned int order = folio_order(folio);
++
++	ASSERT3U(order, <, abd_lru_nr_orders);
++	ida_free(&abd_lru_idas[order], (unsigned int)(folio->index >> order));
++}
++
 +static int
 +abd_lru_migrate_folio(struct address_space *mapping, struct folio *dst,
 +    struct folio *src, enum migrate_mode mode)
@@ -952,7 +942,6 @@ index 8ecdb25..4471211 100644
 +	int rc, i = 0;
 +
 +	ABDSTAT_BUMP(abdstat_page_isolate_asked);
-+	/* Left behind by a split after the ABD was evicted: plain page cache. */
 +	if (abd == NULL)
 +		return (migrate_folio(mapping, dst, src, mode));
 +
@@ -986,7 +975,7 @@ index 8ecdb25..4471211 100644
 +	int64_t bytes = 0, folios = 0;
 +	int i = 0;
 +
-+	if (abd_lru_mapping == NULL || abd_is_linear(abd) ||
++	if (!zfs_abd_lru_enable || !abd_lru_ready || abd_is_linear(abd) ||
 +	    abd_is_gang(abd) || abd_is_from_pages(abd) ||
 +	    !(abd->abd_flags & ABD_FLAG_OWNER) || abd_is_lru(abd))
 +		return;
@@ -998,13 +987,26 @@ index 8ecdb25..4471211 100644
 +
 +	abd_for_each_sg(abd, sg, ABD_SCATTER(abd).abd_nents, i) {
 +		struct folio *folio = page_folio(sg_page(sg));
++		unsigned int order = folio_order(folio);
++		int id;
 +
 +		ASSERT(folio_test_private(folio));
++		ASSERT3U(order, <, abd_lru_nr_orders);
++
++		id = ida_alloc_max(&abd_lru_idas[order], INT_MAX,
++		    GFP_NOIO | __GFP_NOWARN);
++		if (id < 0) {
++			ABDSTAT_BUMP(abdstat_lru_join_fail);
++			continue;
++		}
++
 +		folio_change_private(folio, abd);
-+		/* Not the oldest generation, or the root memcg never ages. */
-+		if (filemap_add_folio_active(abd_lru_mapping, folio,
-+		    abd_lru_index(folio_order(folio)),
++		folio_set_referenced(folio);
++		if (add_to_page_cache_lru(&folio->page, abd_lru_mappings[order],
++		    ((pgoff_t)(unsigned int)id) << order,
 +		    GFP_NOIO | __GFP_NOWARN) != 0) {
++			folio_clear_referenced(folio);
++			ida_free(&abd_lru_idas[order], (unsigned int)id);
 +			folio_change_private(folio,
 +			    (void *)ABD_FILE_CACHE_PAGE);
 +			ABDSTAT_BUMP(abdstat_lru_join_fail);
@@ -1012,6 +1014,7 @@ index 8ecdb25..4471211 100644
 +		}
 +		folio_mark_uptodate(folio);
 +		folio_unlock(folio);
++		folio_mark_accessed(folio);
 +		folio_put(folio);
 +		bytes += sg->length;
 +		folios++;
@@ -1054,12 +1057,6 @@ index 8ecdb25..4471211 100644
 +	}
 +}
 +
-+/*
-+ * Called with abd_mtx held and every chunk already referenced and locked when
-+ * the reclaimer is the one freeing. abd_reclaiming, if set, names the folio it
-+ * was called on: that one is only detached, the kernel takes it out of the
-+ * mapping and frees it itself.
-+ */
 +static void
 +abd_lru_free_chunks(abd_t *abd)
 +{
@@ -1082,7 +1079,7 @@ index 8ecdb25..4471211 100644
 +
 +	abd_for_each_sg(abd, sg, nr_pages, i) {
 +		struct folio *folio;
-+		int order;
++		unsigned int order;
 +
 +		if (reclaiming != NULL &&
 +		    page_folio(sg_page(sg)) == reclaiming) {
@@ -1111,10 +1108,12 @@ index 8ecdb25..4471211 100644
 +			}
 +		}
 +		order = folio_order(folio);
-+		if (folio->mapping == abd_lru_mapping) {
++		if (order < abd_lru_nr_orders &&
++		    folio->mapping == abd_lru_mappings[order]) {
 +			ASSERT3P(folio_get_private(folio), ==, abd);
-+			filemap_remove_folio(folio);
 +			folio_detach_private(folio);
++			VERIFY0(generic_error_remove_folio(
++			    abd_lru_mappings[order], folio));
 +			folio_unlock(folio);
 +			folio_put(folio);
 +			bytes += sg->length;
@@ -1133,11 +1132,6 @@ index 8ecdb25..4471211 100644
 +	mutex_exit(&abd->abd_mtx);
 +}
 +
-+/*
-+ * Only the module's own pinned mount, never one from userspace, so the type
-+ * needs no owner: a mount owned by the module would pin it and the module
-+ * could never be unloaded to release the mount.
-+ */
 +static int
 +abd_lru_init_fs_context(struct fs_context *fc)
 +{
@@ -1155,13 +1149,14 @@ index 8ecdb25..4471211 100644
 +static const struct address_space_operations abd_lru_aops = {
 +	.release_folio = abd_lru_release_folio,
 +	.migrate_folio = abd_lru_migrate_folio,
++	.free_folio = abd_lru_free_folio,
 +	.dirty_folio = noop_dirty_folio,
 +};
 +
 +static void
 +abd_lru_init(void)
 +{
-+	struct inode *inode;
++	unsigned int o;
 +
 +	if (register_filesystem(&abd_lru_fs_type) != 0)
 +		return;
@@ -1170,33 +1165,64 @@ index 8ecdb25..4471211 100644
 +		unregister_filesystem(&abd_lru_fs_type);
 +		return;
 +	}
-+	inode = alloc_anon_inode(abd_lru_mnt->mnt_sb);
-+	if (IS_ERR(inode)) {
-+		simple_release_fs(&abd_lru_mnt, &abd_lru_mnt_count);
-+		unregister_filesystem(&abd_lru_fs_type);
-+		return;
++
++	abd_lru_nr_orders = MIN((unsigned int)MAX_PAGECACHE_ORDER + 1,
++	    ABD_LRU_MAX_ORDERS);
++	for (o = 0; o < abd_lru_nr_orders; o++) {
++		struct inode *inode = alloc_anon_inode(abd_lru_mnt->mnt_sb);
++
++		if (IS_ERR(inode)) {
++			while (o-- > 0) {
++				abd_lru_mappings[o] = NULL;
++				iput(abd_lru_inodes[o]);
++				abd_lru_inodes[o] = NULL;
++				ida_destroy(&abd_lru_idas[o]);
++			}
++			abd_lru_nr_orders = 0;
++			simple_release_fs(&abd_lru_mnt, &abd_lru_mnt_count);
++			unregister_filesystem(&abd_lru_fs_type);
++			return;
++		}
++
++		inode->i_mode = S_IFREG | S_IRUSR | S_IWUSR;
++		inode->i_mapping->a_ops = &abd_lru_aops;
++#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
++		mapping_set_folio_order_range(inode->i_mapping, o, o);
++#else
++		mapping_set_large_folios(inode->i_mapping);
++#endif
++		mapping_clear_unevictable(inode->i_mapping);
++		mapping_set_exiting(inode->i_mapping);
++#ifdef HAVE_AS_KERNEL_FILE
++		set_bit(AS_KERNEL_FILE, &inode->i_mapping->flags);
++#endif
++		mapping_set_gfp_mask(inode->i_mapping,
++		    mapping_gfp_mask(inode->i_mapping) &
++		    ~(__GFP_RECLAIM | __GFP_IO | __GFP_FS));
++		ida_init(&abd_lru_idas[o]);
++		abd_lru_inodes[o] = inode;
++		abd_lru_mappings[o] = inode->i_mapping;
 +	}
 +
-+	inode->i_mapping->a_ops = &abd_lru_aops;
-+	mapping_set_large_folios(inode->i_mapping);
-+	mapping_clear_unevictable(inode->i_mapping);
-+	/* Indices are never reused, so a shadow of what left would only pile up. */
-+	mapping_set_exiting(inode->i_mapping);
-+	set_bit(AS_KERNEL_FILE, &inode->i_mapping->flags);
-+	atomic64_set(&abd_lru_next_index, 0);
-+	abd_lru_inode = inode;
-+	abd_lru_mapping = inode->i_mapping;
++	abd_lru_ready = B_TRUE;
 +}
 +
 +static void
 +abd_lru_fini(void)
 +{
-+	if (abd_lru_mapping == NULL)
++	unsigned int o;
++
++	if (!abd_lru_ready)
 +		return;
 +
-+	abd_lru_mapping = NULL;
-+	iput(abd_lru_inode);
-+	abd_lru_inode = NULL;
++	abd_lru_ready = B_FALSE;
++	for (o = 0; o < abd_lru_nr_orders; o++) {
++		abd_lru_mappings[o] = NULL;
++		iput(abd_lru_inodes[o]);
++		abd_lru_inodes[o] = NULL;
++		ida_destroy(&abd_lru_idas[o]);
++	}
++	abd_lru_nr_orders = 0;
 +	simple_release_fs(&abd_lru_mnt, &abd_lru_mnt_count);
 +	unregister_filesystem(&abd_lru_fs_type);
 +}
@@ -1251,7 +1277,7 @@ index 8ecdb25..4471211 100644
  /*
   * This must be called if any of the sg_table allocation functions
   * are called.
-@@ -456,6 +1251,11 @@ abd_free_chunks(abd_t *abd)
+@@ -456,6 +1235,11 @@ abd_free_chunks(abd_t *abd)
  	 * Scatter ABDs may be constructed by abd_alloc_from_pages() from
  	 * an array of pages. In which case they should not be freed.
  	 */
@@ -1263,7 +1289,7 @@ index 8ecdb25..4471211 100644
  	if (!abd_is_from_pages(abd)) {
  		abd_for_each_sg(abd, sg, nr_pages, i) {
  			page = sg_page(sg);
-@@ -620,6 +1420,32 @@ abd_kstats_update(kstat_t *ksp, int rw)
+@@ -620,6 +1404,32 @@ abd_kstats_update(kstat_t *ksp, int rw)
  	    wmsum_value(&abd_sums.abdstat_scatter_page_alloc_retry);
  	as->abdstat_scatter_sg_table_retry.value.ui64 =
  	    wmsum_value(&abd_sums.abdstat_scatter_sg_table_retry);
@@ -1296,7 +1322,7 @@ index 8ecdb25..4471211 100644
  	return (0);
  }
  
-@@ -643,6 +1469,19 @@ abd_init(void)
+@@ -643,6 +1453,19 @@ abd_init(void)
  	wmsum_init(&abd_sums.abdstat_scatter_page_multi_zone, 0);
  	wmsum_init(&abd_sums.abdstat_scatter_page_alloc_retry, 0);
  	wmsum_init(&abd_sums.abdstat_scatter_sg_table_retry, 0);
@@ -1316,7 +1342,7 @@ index 8ecdb25..4471211 100644
  
  	abd_ksp = kstat_create("zfs", 0, "abdstats", "misc", KSTAT_TYPE_NAMED,
  	    sizeof (abd_stats) / sizeof (kstat_named_t), KSTAT_FLAG_VIRTUAL);
-@@ -659,11 +1498,17 @@ abd_init(void)
+@@ -659,11 +1482,17 @@ abd_init(void)
  	}
  
  	abd_alloc_zero_scatter();
@@ -1334,7 +1360,7 @@ index 8ecdb25..4471211 100644
  	abd_free_zero_scatter();
  
  	if (abd_ksp != NULL) {
-@@ -683,6 +1528,19 @@ abd_fini(void)
+@@ -683,6 +1512,19 @@ abd_fini(void)
  	wmsum_fini(&abd_sums.abdstat_scatter_page_multi_zone);
  	wmsum_fini(&abd_sums.abdstat_scatter_page_alloc_retry);
  	wmsum_fini(&abd_sums.abdstat_scatter_sg_table_retry);
@@ -1354,7 +1380,7 @@ index 8ecdb25..4471211 100644
  
  	if (abd_cache) {
  		kmem_cache_destroy(abd_cache);
-@@ -818,6 +1676,9 @@ abd_get_offset_scatter(abd_t *abd, abd_t *sabd, size_t off,
+@@ -818,6 +1660,9 @@ abd_get_offset_scatter(abd_t *abd, abd_t *sabd, size_t off,
  	ABD_SCATTER(abd).abd_sgl = sg;
  	ABD_SCATTER(abd).abd_offset = new_offset;
  	ABD_SCATTER(abd).abd_nents = ABD_SCATTER(sabd).abd_nents - i;
@@ -1364,30 +1390,17 @@ index 8ecdb25..4471211 100644
  
  	if (abd_is_from_pages(sabd))
  		abd->abd_flags |= ABD_FLAG_FROM_PAGES;
-@@ -923,7 +1784,12 @@ abd_iter_map(struct abd_iter *aiter)
+@@ -923,6 +1768,9 @@ abd_iter_map(struct abd_iter *aiter)
  		aiter->iter_mapsize = MIN(aiter->iter_sg->length - offset,
  		    aiter->iter_abd->abd_size - aiter->iter_pos);
  
 +#ifdef ABD_LRU
 +		aiter->iter_folio = abd_sg_grab(aiter->iter_sg);
-+		struct page *page = &aiter->iter_folio->page;
-+#else
- 		struct page *page = sg_page(aiter->iter_sg);
 +#endif
+ 		struct page *page = sg_page(aiter->iter_sg);
  		if (PageHighMem(page)) {
  			page = nth_page(page, offset / PAGE_SIZE);
- 			offset &= PAGE_SIZE - 1;
-@@ -950,12 +1816,20 @@ abd_iter_unmap(struct abd_iter *aiter)
- 	if (!abd_is_linear(aiter->iter_abd)) {
- 		size_t offset = aiter->iter_offset;
- 
-+#ifdef ABD_LRU
-+		struct page *page = &aiter->iter_folio->page;
-+#else
- 		struct page *page = sg_page(aiter->iter_sg);
-+#endif
- 		if (PageHighMem(page))
- 			offset &= PAGE_SIZE - 1;
+@@ -956,6 +1804,10 @@ abd_iter_unmap(struct abd_iter *aiter)
  
  		/* LINTED E_FUNC_SET_NOT_USED */
  		zfs_kunmap_local(aiter->iter_mapaddr - offset);
@@ -1398,15 +1411,10 @@ index 8ecdb25..4471211 100644
  	}
  
  	ASSERT3P(aiter->iter_mapaddr, !=, NULL);
-@@ -1131,9 +2005,29 @@ abd_return_buf_copy(abd_t *abd, void *buf, size_t n)
+@@ -1131,9 +1983,24 @@ abd_return_buf_copy(abd_t *abd, void *buf, size_t n)
  #define	ABD_ITER_PAGE_SIZE(page)	(PAGESIZE)
  #endif
  
-+/*
-+ * The page abd_iter_page() hands out stays referenced until the next page is
-+ * asked for or the iteration is declared over; a bio that wants it for longer
-+ * takes its own reference through abd_lru_hold_page() in the meantime.
-+ */
 +void
 +abd_iter_page_release(struct abd_iter *aiter)
 +{
@@ -1428,30 +1436,34 @@ index 8ecdb25..4471211 100644
  	if (abd_iter_at_end(aiter)) {
  		aiter->iter_page = NULL;
  		aiter->iter_page_doff = 0;
-@@ -1166,8 +2060,14 @@ abd_iter_page(struct abd_iter *aiter)
+@@ -1166,6 +2033,9 @@ abd_iter_page(struct abd_iter *aiter)
  		ASSERT(!abd_is_gang(aiter->iter_abd));
  
  		/* current scatter page */
 +#ifdef ABD_LRU
 +		aiter->iter_folio = abd_sg_grab(aiter->iter_sg);
-+		page = nth_page(&aiter->iter_folio->page,
-+		    aiter->iter_offset >> PAGE_SHIFT);
-+#else
++#endif
  		page = nth_page(sg_page(aiter->iter_sg),
  		    aiter->iter_offset >> PAGE_SHIFT);
-+#endif
  
- 		/* position within page */
- 		doff = aiter->iter_offset & (PAGESIZE - 1);
+@@ -1222,3 +2092,8 @@ MODULE_PARM_DESC(zfs_abd_scatter_min_size,
+ module_param(zfs_abd_scatter_max_order, uint, 0644);
+ MODULE_PARM_DESC(zfs_abd_scatter_max_order,
+ 	"Maximum order allocation used for a scatter ABD.");
++#ifdef ABD_LRU
++module_param(zfs_abd_lru_enable, int, 0644);
++MODULE_PARM_DESC(zfs_abd_lru_enable,
++	"Keep clean ARC buffers as folios in the Linux page cache.");
++#endif
 diff --git a/module/os/linux/zfs/vdev_disk.c b/module/os/linux/zfs/vdev_disk.c
-index b00e74b..77c3d2a 100644
+index b00e74b..4255cf7 100644
 --- a/module/os/linux/zfs/vdev_disk.c
 +++ b/module/os/linux/zfs/vdev_disk.c
 @@ -718,6 +718,9 @@ typedef struct {
  
  	abd_t		*vbio_abd;	/* abd carrying borrowed linear buf */
  
-+	abd_t		*vbio_held_abd;	/* abd whose pages the bios reference */
++	abd_t		*vbio_held_abd;
 +	uint64_t	vbio_held_size;
 +
  	uint_t		vbio_max_segs;	/* max segs per bio */
@@ -1466,7 +1478,7 @@ index b00e74b..77c3d2a 100644
  	vbio->vbio_max_segs = vdev_bio_max_segs(bdev);
  	vbio->vbio_max_bytes = vdev_bio_max_bytes(bdev);
  	vbio->vbio_lbs_mask = ~(bdev_logical_block_size(bdev)-1);
-@@ -807,9 +812,19 @@ static int
+@@ -807,9 +812,18 @@ static int
  vbio_fill_cb(struct page *page, size_t off, size_t len, void *priv)
  {
  	vbio_t *vbio = priv;
@@ -1474,7 +1486,6 @@ index b00e74b..77c3d2a 100644
  	return (vbio_add_page(vbio, page, len, off));
  }
  
-+/* Iterator callback to drop the references vbio_fill_cb() took. */
 +static int
 +vbio_release_cb(struct page *page, size_t off, size_t len, void *priv)
 +{
@@ -1486,7 +1497,7 @@ index b00e74b..77c3d2a 100644
  /* Create some BIOs, fill them with data and submit them */
  static void
  vbio_submit(vbio_t *vbio, abd_t *abd, uint64_t size)
-@@ -825,6 +840,8 @@ vbio_submit(vbio_t *vbio, abd_t *abd, uint64_t size)
+@@ -825,6 +839,8 @@ vbio_submit(vbio_t *vbio, abd_t *abd, uint64_t size)
  	struct blk_plug plug;
  	blk_start_plug(&plug);
  
@@ -1495,7 +1506,7 @@ index b00e74b..77c3d2a 100644
  	(void) abd_iterate_page_func(abd, 0, size, vbio_fill_cb, vbio);
  	ASSERT(vbio->vbio_bio);
  
-@@ -1278,6 +1295,12 @@ vdev_disk_io_done(zio_t *zio)
+@@ -1278,6 +1294,12 @@ vdev_disk_io_done(zio_t *zio)
  		vbio_t *vbio = zio->io_bio;
  		zio->io_bio = NULL;
  
@@ -1509,7 +1520,7 @@ index b00e74b..77c3d2a 100644
  		 * If we copied the ABD before issuing it, clean up and return
  		 * the copy to the ADB, with changes if appropriate.
 diff --git a/module/zfs/abd.c b/module/zfs/abd.c
-index 7ea07c4..c06a799 100644
+index 7ea07c4..4a6ce13 100644
 --- a/module/zfs/abd.c
 +++ b/module/zfs/abd.c
 @@ -118,8 +118,10 @@ abd_verify(abd_t *abd)
@@ -1524,19 +1535,15 @@ index 7ea07c4..c06a799 100644
  	IMPLY(abd->abd_flags & ABD_FLAG_META, abd->abd_flags & ABD_FLAG_OWNER);
  	if (abd_is_linear(abd)) {
  		ASSERT3U(abd->abd_size, >, 0);
-@@ -823,6 +825,11 @@ abd_iterate_page_func(abd_t *abd, size_t off, size_t size,
+@@ -823,6 +825,7 @@ abd_iterate_page_func(abd_t *abd, size_t off, size_t size,
  		ret = func(aiter.iter_page, aiter.iter_page_doff,
  		    len, private);
  
-+		/*
-+		 * Before the iterator moves: stepping into the next gang
-+		 * child reinitialises it and would drop the reference.
-+		 */
 +		abd_iter_page_release(&aiter);
  		aiter.iter_page = NULL;
  		aiter.iter_page_doff = 0;
  		aiter.iter_page_dsize = 0;
-@@ -907,6 +914,7 @@ abd_copy_from_buf_off(abd_t *abd, const void *buf, size_t off, size_t size)
+@@ -907,6 +910,7 @@ abd_copy_from_buf_off(abd_t *abd, const void *buf, size_t off, size_t size)
  {
  	struct buf_arg ba_ptr = { (void *) buf };
  
@@ -1544,7 +1551,7 @@ index 7ea07c4..c06a799 100644
  	(void) abd_iterate_func(abd, off, size, abd_copy_from_buf_off_cb,
  	    &ba_ptr);
  }
-@@ -925,6 +933,7 @@ abd_zero_off_cb(void *buf, size_t size, void *private)
+@@ -925,6 +929,7 @@ abd_zero_off_cb(void *buf, size_t size, void *private)
  void
  abd_zero_off(abd_t *abd, size_t off, size_t size)
  {
@@ -1552,7 +1559,7 @@ index 7ea07c4..c06a799 100644
  	(void) abd_iterate_func(abd, off, size, abd_zero_off_cb, NULL);
  }
  
-@@ -998,6 +1007,7 @@ abd_copy_off_cb(void *dbuf, void *sbuf, size_t size, void *private)
+@@ -998,6 +1003,7 @@ abd_copy_off_cb(void *dbuf, void *sbuf, size_t size, void *private)
  void
  abd_copy_off(abd_t *dabd, abd_t *sabd, size_t doff, size_t soff, size_t size)
  {
@@ -1561,10 +1568,10 @@ index 7ea07c4..c06a799 100644
  	    abd_copy_off_cb, NULL);
  }
 diff --git a/module/zfs/arc.c b/module/zfs/arc.c
-index c102ddf..62e211b 100644
+index 34dad8b..28eb414 100644
 --- a/module/zfs/arc.c
 +++ b/module/zfs/arc.c
-@@ -540,6 +540,11 @@ arc_stats_t arc_stats = {
+@@ -532,6 +532,11 @@ arc_stats_t arc_stats = {
  	{ "evict_l2_eligible_mru",	KSTAT_DATA_UINT64 },
  	{ "evict_l2_ineligible",	KSTAT_DATA_UINT64 },
  	{ "evict_l2_skip",		KSTAT_DATA_UINT64 },
@@ -1573,10 +1580,10 @@ index c102ddf..62e211b 100644
 +	{ "lru_evict_skip",		KSTAT_DATA_UINT64 },
 +	{ "lru_evict_held",		KSTAT_DATA_UINT64 },
 +	{ "lru_evict_busy",		KSTAT_DATA_UINT64 },
- 	{ "move_relocated",		KSTAT_DATA_UINT64 },
- 	{ "move_not_live",		KSTAT_DATA_UINT64 },
- 	{ "move_raced",			KSTAT_DATA_UINT64 },
-@@ -2996,8 +3001,10 @@ arc_hdr_free_on_write(arc_buf_hdr_t *hdr, boolean_t free_rdata)
+ 	{ "hash_elements",		KSTAT_DATA_UINT64 },
+ 	{ "hash_elements_max",		KSTAT_DATA_UINT64 },
+ 	{ "hash_collisions",		KSTAT_DATA_UINT64 },
+@@ -2976,8 +2981,10 @@ arc_hdr_free_on_write(arc_buf_hdr_t *hdr, boolean_t free_rdata)
  	}
  
  	if (free_rdata) {
@@ -1587,26 +1594,38 @@ index c102ddf..62e211b 100644
  		l2arc_free_abd_on_write(hdr->b_l1hdr.b_pabd, size, type);
  	}
  }
-@@ -3588,6 +3595,9 @@ arc_hdr_move(void *buf, void *newbuf, size_t size, void *arg)
- #ifdef ZFS_DEBUG
- 	mutex_init(&nhdr->b_l1hdr.b_freeze_lock, NULL, MUTEX_DEFAULT, NULL);
- #endif
-+	abd_lru_rebind(nhdr->b_l1hdr.b_pabd, nhdr);
-+	if (HDR_HAS_RABD(nhdr))
-+		abd_lru_rebind(nhdr->b_crypt_hdr.b_rabd, nhdr);
+@@ -3770,7 +3777,7 @@ arc_buf_destroy(arc_buf_t *buf, const void *tag)
+  * only the evicted headers size.
+  */
+ static int64_t
+-arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted)
++arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted, boolean_t prelocked)
+ {
+ 	arc_state_t *evicted_state, *state;
+ 	int64_t bytes_evicted = 0;
+@@ -3838,6 +3845,18 @@ arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted)
+ 		return (bytes_evicted);
+ 	}
  
- 	if (mls != NULL) {
- 		/*
-@@ -4087,6 +4097,124 @@ arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted)
++	if (!prelocked && !HDR_L2_WRITING(hdr)) {
++		abd_t *rabd = HDR_HAS_RABD(hdr) ?
++		    hdr->b_crypt_hdr.b_rabd : NULL;
++
++		if (!abd_lru_try_prelock(hdr->b_l1hdr.b_pabd))
++			return (bytes_evicted);
++		if (!abd_lru_try_prelock(rabd)) {
++			abd_lru_prelock_release(hdr->b_l1hdr.b_pabd);
++			return (bytes_evicted);
++		}
++	}
++
+ 	if (HDR_HAS_L2HDR(hdr)) {
+ 		ARCSTAT_INCR(arcstat_evict_l2_cached, HDR_GET_LSIZE(hdr));
+ 	} else {
+@@ -3891,6 +3910,135 @@ arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted)
  	return (bytes_evicted);
  }
  
-+/*
-+ * The kernel wants a page of a clean buffer back. The ABD layer calls with its
-+ * own mutex held and the header it was bound to; the header is alive because a
-+ * header frees or hands off its ABD only under the hash lock taken here, and
-+ * the binding is changed under that lock as well.
-+ */
 +static kmutex_t *
 +arc_lru_lock(void *arg)
 +{
@@ -1634,8 +1653,11 @@ index c102ddf..62e211b 100644
 +{
 +	arc_buf_hdr_t *hdr = arg;
 +	arc_state_t *state;
++	arc_buf_contents_t type;
++	multilist_sublist_t *from, *to = NULL;
++	l2arc_dev_t *dev = NULL;
 +	abd_t *other;
-+	uint64_t evicted, real_evicted;
++	uint64_t evicted = 0, real_evicted;
 +
 +	ASSERT(MUTEX_HELD(HDR_LOCK(hdr)));
 +
@@ -1656,43 +1678,61 @@ index c102ddf..62e211b 100644
 +		return (B_FALSE);
 +	}
 +
-+	/*
-+	 * Reclaim entered from an allocation made while walking this very
-+	 * list, or the l2arc device list, with a neighbour pointer in hand.
-+	 */
-+	if (multilist_sublist_held_obj(&state->arcs_list[arc_buf_type(hdr)],
-+	    hdr) || (HDR_HAS_L2HDR(hdr) &&
-+	    MUTEX_HELD(&hdr->b_l2hdr.b_dev->l2ad_mtx))) {
++	if (HDR_HAS_L2HDR(hdr) &&
++	    MUTEX_HELD(&hdr->b_l2hdr.b_dev->l2ad_mtx)) {
 +		ARCSTAT_BUMP(arcstat_lru_evict_held);
 +		return (B_FALSE);
 +	}
 +
-+	/*
-+	 * Eviction frees every buffer of the header, not just the one the page
-+	 * belongs to, and an encrypted header carries two. The reclaimer holds
-+	 * the chunks of the one it was called on; the other is taken here or
-+	 * the folio is left alone, because by the time it is freed no lock may
-+	 * be waited for.
-+	 */
++	type = arc_buf_type(hdr);
++	from = multilist_sublist_trylock_obj(&state->arcs_list[type], hdr);
++	if (from == NULL) {
++		ARCSTAT_BUMP(arcstat_lru_evict_held);
++		return (B_FALSE);
++	}
++	if (state != arc_uncached) {
++		arc_state_t *ghost =
++		    (state == arc_mru) ? arc_mru_ghost : arc_mfu_ghost;
++
++		to = multilist_sublist_trylock_obj(&ghost->arcs_list[type],
++		    hdr);
++		if (to == NULL) {
++			ARCSTAT_BUMP(arcstat_lru_evict_held);
++			goto out;
++		}
++	} else if (HDR_HAS_L2HDR(hdr)) {
++		if (!mutex_tryenter(&hdr->b_l2hdr.b_dev->l2ad_mtx)) {
++			ARCSTAT_BUMP(arcstat_lru_evict_held);
++			goto out;
++		}
++		dev = hdr->b_l2hdr.b_dev;
++	}
++
 +	other = (hdr->b_l1hdr.b_pabd != NULL && hdr->b_l1hdr.b_pabd != abd) ?
 +	    hdr->b_l1hdr.b_pabd :
 +	    (HDR_HAS_RABD(hdr) && hdr->b_crypt_hdr.b_rabd != abd) ?
 +	    hdr->b_crypt_hdr.b_rabd : NULL;
 +	if (!abd_lru_try_prelock(other)) {
 +		ARCSTAT_BUMP(arcstat_lru_evict_busy);
-+		return (B_FALSE);
++		goto out;
 +	}
 +
-+	evicted = arc_evict_hdr(hdr, &real_evicted);
++	evicted = arc_evict_hdr(hdr, &real_evicted, B_TRUE);
 +	if (evicted == 0) {
 +		abd_lru_prelock_release(other);
 +		ARCSTAT_BUMP(arcstat_lru_evict_skip);
-+		return (B_FALSE);
++	} else {
++		ARCSTAT_BUMP(arcstat_lru_evict);
++		ARCSTAT_INCR(arcstat_lru_evict_bytes, evicted);
 +	}
 +
-+	ARCSTAT_BUMP(arcstat_lru_evict);
-+	ARCSTAT_INCR(arcstat_lru_evict_bytes, evicted);
-+	return (B_TRUE);
++out:
++	if (dev != NULL)
++		mutex_exit(&dev->l2ad_mtx);
++	if (to != NULL)
++		multilist_sublist_unlock(to);
++	multilist_sublist_unlock(from);
++	return (evicted != 0);
 +}
 +
 +static const abd_lru_ops_t arc_lru_ops = {
@@ -1700,10 +1740,6 @@ index c102ddf..62e211b 100644
 +	.lru_evict = arc_lru_evict,
 +};
 +
-+/*
-+ * A buffer whose data is final joins the page cache: hashed, no io on it, and
-+ * from now on only read until it is freed.
-+ */
 +static void
 +arc_hdr_lru_join(arc_buf_hdr_t *hdr)
 +{
@@ -1722,7 +1758,17 @@ index c102ddf..62e211b 100644
  static void
  arc_set_need_free(void)
  {
-@@ -5542,6 +5670,13 @@ arc_access(arc_buf_hdr_t *hdr, arc_flags_t arc_flags, boolean_t hit)
+@@ -3970,7 +4118,8 @@ arc_evict_state_impl(multilist_t *ml, int idx, arc_buf_hdr_t *marker,
+ 
+ 		if (mutex_tryenter(hash_lock)) {
+ 			uint64_t revicted;
+-			uint64_t evicted = arc_evict_hdr(hdr, &revicted);
++			uint64_t evicted = arc_evict_hdr(hdr, &revicted,
++			    B_FALSE);
+ 			mutex_exit(hash_lock);
+ 
+ 			bytes_evicted += evicted;
+@@ -5344,6 +5493,13 @@ arc_access(arc_buf_hdr_t *hdr, arc_flags_t arc_flags, boolean_t hit)
  	ASSERT(MUTEX_HELD(HDR_LOCK(hdr)));
  	ASSERT(HDR_HAS_L1HDR(hdr));
  
@@ -1736,7 +1782,7 @@ index c102ddf..62e211b 100644
  	/*
  	 * Update buffer prefetch status.
  	 */
-@@ -5949,8 +6084,11 @@ arc_read_done(zio_t *zio)
+@@ -5751,8 +5907,11 @@ arc_read_done(zio_t *zio)
  	arc_hdr_clear_flags(hdr, ARC_FLAG_IO_IN_PROGRESS);
  	(void) remove_reference(hdr, hdr);
  
@@ -1749,7 +1795,7 @@ index c102ddf..62e211b 100644
  
  	/* execute each callback and free its structure */
  	while ((acb = callback_list) != NULL) {
-@@ -7226,6 +7364,7 @@ arc_write_done(zio_t *zio)
+@@ -7028,6 +7187,7 @@ arc_write_done(zio_t *zio)
  		/* if it's not anon, we are doing a scrub */
  		if (exists == NULL && hdr->b_l1hdr.b_state == arc_anon)
  			arc_access(hdr, 0, B_FALSE);
@@ -1757,7 +1803,7 @@ index c102ddf..62e211b 100644
  		mutex_exit(hash_lock);
  	} else {
  		arc_hdr_clear_flags(hdr, ARC_FLAG_IO_IN_PROGRESS);
-@@ -7513,6 +7652,16 @@ arc_kstat_update(kstat_t *ksp, int rw)
+@@ -7315,6 +7475,16 @@ arc_kstat_update(kstat_t *ksp, int rw)
  	    wmsum_value(&arc_sums.arcstat_evict_l2_ineligible);
  	as->arcstat_evict_l2_skip.value.ui64 =
  	    wmsum_value(&arc_sums.arcstat_evict_l2_skip);
@@ -1771,10 +1817,10 @@ index c102ddf..62e211b 100644
 +	    wmsum_value(&arc_sums.arcstat_lru_evict_held);
 +	as->arcstat_lru_evict_busy.value.ui64 =
 +	    wmsum_value(&arc_sums.arcstat_lru_evict_busy);
- 	as->arcstat_move_relocated.value.ui64 =
- 	    wmsum_value(&arc_sums.arcstat_move_relocated);
- 	as->arcstat_move_not_live.value.ui64 =
-@@ -7963,6 +8112,11 @@ arc_state_init(void)
+ 	as->arcstat_hash_elements.value.ui64 =
+ 	    as->arcstat_hash_elements_max.value.ui64 =
+ 	    wmsum_value(&arc_sums.arcstat_hash_elements);
+@@ -7743,6 +7913,11 @@ arc_state_init(void)
  	wmsum_init(&arc_sums.arcstat_evict_l2_eligible_mru, 0);
  	wmsum_init(&arc_sums.arcstat_evict_l2_ineligible, 0);
  	wmsum_init(&arc_sums.arcstat_evict_l2_skip, 0);
@@ -1783,10 +1829,10 @@ index c102ddf..62e211b 100644
 +	wmsum_init(&arc_sums.arcstat_lru_evict_skip, 0);
 +	wmsum_init(&arc_sums.arcstat_lru_evict_held, 0);
 +	wmsum_init(&arc_sums.arcstat_lru_evict_busy, 0);
- 	wmsum_init(&arc_sums.arcstat_move_relocated, 0);
- 	wmsum_init(&arc_sums.arcstat_move_not_live, 0);
- 	wmsum_init(&arc_sums.arcstat_move_raced, 0);
-@@ -8133,6 +8287,11 @@ arc_state_fini(void)
+ 	wmsum_init(&arc_sums.arcstat_hash_elements, 0);
+ 	wmsum_init(&arc_sums.arcstat_hash_collisions, 0);
+ 	wmsum_init(&arc_sums.arcstat_hash_chains, 0);
+@@ -7902,6 +8077,11 @@ arc_state_fini(void)
  	wmsum_fini(&arc_sums.arcstat_evict_l2_eligible_mru);
  	wmsum_fini(&arc_sums.arcstat_evict_l2_ineligible);
  	wmsum_fini(&arc_sums.arcstat_evict_l2_skip);
@@ -1795,30 +1841,33 @@ index c102ddf..62e211b 100644
 +	wmsum_fini(&arc_sums.arcstat_lru_evict_skip);
 +	wmsum_fini(&arc_sums.arcstat_lru_evict_held);
 +	wmsum_fini(&arc_sums.arcstat_lru_evict_busy);
- 	wmsum_fini(&arc_sums.arcstat_move_relocated);
- 	wmsum_fini(&arc_sums.arcstat_move_not_live);
- 	wmsum_fini(&arc_sums.arcstat_move_raced);
+ 	wmsum_fini(&arc_sums.arcstat_hash_elements);
+ 	wmsum_fini(&arc_sums.arcstat_hash_collisions);
+ 	wmsum_fini(&arc_sums.arcstat_hash_chains);
 diff --git a/module/zfs/multilist.c b/module/zfs/multilist.c
-index 337b6cf..ab8b903 100644
+index 46fb792..89a0c8e 100644
 --- a/module/zfs/multilist.c
 +++ b/module/zfs/multilist.c
-@@ -319,6 +319,16 @@ multilist_sublist_trylock_obj(multilist_t *ml, void *obj)
- 	return (mls);
+@@ -304,6 +304,19 @@ multilist_sublist_lock_obj(multilist_t *ml, void *obj)
+ 	return (multilist_sublist_lock_idx(ml, ml->ml_index_func(ml, obj)));
  }
  
-+/* Whether the current thread holds the sublist the specified obj belongs to */
-+boolean_t
-+multilist_sublist_held_obj(multilist_t *ml, void *obj)
++multilist_sublist_t *
++multilist_sublist_trylock_obj(multilist_t *ml, void *obj)
 +{
 +	unsigned int sublist_idx = ml->ml_index_func(ml, obj);
++	multilist_sublist_t *mls;
 +
 +	ASSERT3U(sublist_idx, <, ml->ml_num_sublists);
-+	return (MUTEX_HELD(&ml->ml_sublists[sublist_idx].mls_lock));
++	mls = &ml->ml_sublists[sublist_idx];
++	if (!mutex_tryenter(&mls->mls_lock))
++		return (NULL);
++	return (mls);
 +}
 +
  void
  multilist_sublist_unlock(multilist_sublist_t *mls)
  {
 -- 
-2.55.0
+2.56.1
 

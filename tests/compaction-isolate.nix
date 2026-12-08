@@ -199,6 +199,4 @@ in
     )
   '';
 }).overrideTestDerivation
-  (_: {
-    allowSubstitutes = false;
-  })
+  ((import ./_vm.nix).ramTest { })

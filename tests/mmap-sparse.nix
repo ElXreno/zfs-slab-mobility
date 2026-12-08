@@ -67,10 +67,16 @@ in
       memorySize = memoryMB;
       inherit cores;
       diskSize = 4096;
-      emptyDiskImages = [
-        8192
-        swapMB
-      ];
+      emptyDiskImages =
+        map
+          (size: {
+            inherit size;
+            driveConfig.driveExtraOpts.cache = "unsafe";
+          })
+          [
+            8192
+            swapMB
+          ];
     };
 
     boot = {
@@ -288,6 +294,4 @@ in
     assert rc == "0", f"b3sum exited {rc}"
   '';
 }).overrideTestDerivation
-  (_: {
-    allowSubstitutes = false;
-  })
+  ((import ./_vm.nix).ramTest { })

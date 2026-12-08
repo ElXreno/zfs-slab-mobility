@@ -13,10 +13,6 @@
       flake-utils,
     }:
     {
-      # The patch series itself, which belongs to no system: a machine that
-      # wants to run what this measures takes the files from here rather than
-      # keeping a copy that drifts. patches.zfs.relocation is the set to run,
-      # patches.zfs.withProbes adds what only answers questions.
       patches = import ./nix/patches.nix;
     }
     //
@@ -54,6 +50,9 @@
         in
         {
           checks = lib.optionalAttrs (system == "x86_64-linux") suite.checks;
+          legacyPackages = lib.optionalAttrs (system == "x86_64-linux") {
+            inherit (suite) variants;
+          };
 
           packages = {
             inherit

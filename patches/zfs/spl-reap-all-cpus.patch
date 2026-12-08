@@ -1,0 +1,198 @@
+From 4fae1a339a54ebaf58a95b70e6a766f5d7800a47 Mon Sep 17 00:00:00 2001
+From: ElXreno <elxreno@gmail.com>
+Date: Tue, 8 Dec 2026 01:14:02 +0300
+Subject: [PATCH] spl: drain per-cpu magazines across all CPUs on reap
+
+spl_kmem_cache_reap_now() only flushed the magazine of the CPU it happened
+to run on, leaving objects cached in every other CPU's magazine pinned
+indefinitely even under memory pressure. On a 32-CPU host, arc_reap_zthr
+reclaimed at most 1/32 of idle zio_buf_comb_* magazine memory.
+
+Add a per-magazine spinlock (skm_lock) protecting local alloc, free, and
+refill, and iterate for_each_possible_cpu() in spl_kmem_cache_reap_now().
+Remote magazines are drained in 32-pointer stack batches (bounded per CPU
+to skc_mag_size) so skm_lock and skc_lock are never nested in reverse
+order during reap.
+---
+ include/os/linux/spl/sys/kmem_cache.h |  1 +
+ module/os/linux/spl/spl-kmem-cache.c  | 77 ++++++++++++++++-----------
+ 2 files changed, 47 insertions(+), 31 deletions(-)
+
+diff --git a/include/os/linux/spl/sys/kmem_cache.h b/include/os/linux/spl/sys/kmem_cache.h
+index ca84a92..7501528 100644
+--- a/include/os/linux/spl/sys/kmem_cache.h
++++ b/include/os/linux/spl/sys/kmem_cache.h
+@@ -106,6 +106,7 @@ typedef struct spl_kmem_magazine {
+ 	uint32_t		skm_refill;	/* Batch refill size */
+ 	struct spl_kmem_cache	*skm_cache;	/* Owned by cache */
+ 	unsigned int		skm_cpu;	/* Owned by cpu */
++	spinlock_t		skm_lock;
+ 	void			*skm_objs[];	/* Object pointers */
+ } spl_kmem_magazine_t;
+ 
+diff --git a/module/os/linux/spl/spl-kmem-cache.c b/module/os/linux/spl/spl-kmem-cache.c
+index 8596a71..27e0a13 100644
+--- a/module/os/linux/spl/spl-kmem-cache.c
++++ b/module/os/linux/spl/spl-kmem-cache.c
+@@ -601,6 +601,7 @@ spl_magazine_alloc(spl_kmem_cache_t *skc, int cpu)
+ 		skm->skm_refill = skc->skc_mag_refill;
+ 		skm->skm_cache = skc;
+ 		skm->skm_cpu = cpu;
++		spin_lock_init(&skm->skm_lock);
+ 	}
+ 
+ 	return (skm);
+@@ -1101,7 +1102,8 @@ spl_cache_grow(spl_kmem_cache_t *skc, int flags, void **obj)
+  * the address of a single emergency object is returned for use by the caller.
+  */
+ static void *
+-spl_cache_refill(spl_kmem_cache_t *skc, spl_kmem_magazine_t *skm, int flags)
++spl_cache_refill(spl_kmem_cache_t *skc, spl_kmem_magazine_t *skm, int flags,
++    unsigned long irq_flags)
+ {
+ 	spl_kmem_slab_t *sks;
+ 	int count = 0, rc, refill;
+@@ -1117,21 +1119,23 @@ spl_cache_refill(spl_kmem_cache_t *skc, spl_kmem_magazine_t *skm, int flags)
+ 		/* No slabs available we may need to grow the cache */
+ 		if (list_empty(&skc->skc_partial_list)) {
+ 			spin_unlock(&skc->skc_lock);
++			spin_unlock_irqrestore(&skm->skm_lock, irq_flags);
+ 
+-			local_irq_enable();
+ 			rc = spl_cache_grow(skc, flags, &obj);
+-			local_irq_disable();
+ 
+ 			/* Emergency object for immediate use by caller */
+ 			if (rc == 0 && obj != NULL)
+ 				return (obj);
+ 
+ 			if (rc)
+-				goto out;
++				return (NULL);
+ 
+-			/* Rescheduled to different CPU skm is not local */
+-			if (skm != skc->skc_mag[smp_processor_id()])
+-				goto out;
++			local_irq_save(irq_flags);
++			if (skm != skc->skc_mag[smp_processor_id()]) {
++				local_irq_restore(irq_flags);
++				return (NULL);
++			}
++			spin_lock(&skm->skm_lock);
+ 
+ 			/*
+ 			 * Potentially rescheduled to the same CPU but
+@@ -1171,7 +1175,7 @@ spl_cache_refill(spl_kmem_cache_t *skc, spl_kmem_magazine_t *skm, int flags)
+ 	}
+ 
+ 	spin_unlock(&skc->skc_lock);
+-out:
++	spin_unlock_irqrestore(&skm->skm_lock, irq_flags);
+ 	return (NULL);
+ }
+ 
+@@ -1255,31 +1259,26 @@ spl_kmem_cache_alloc(spl_kmem_cache_t *skc, int flags)
+ 		goto ret;
+ 	}
+ 
+-	local_irq_disable();
++	unsigned long irq_flags;
+ 
+ restart:
+-	/*
+-	 * Safe to update per-cpu structure without lock, but
+-	 * in the restart case we must be careful to reacquire
+-	 * the local magazine since this may have changed
+-	 * when we need to grow the cache.
+-	 */
++	local_irq_save(irq_flags);
+ 	skm = skc->skc_mag[smp_processor_id()];
+ 	ASSERT(skm->skm_magic == SKM_MAGIC);
++	spin_lock(&skm->skm_lock);
+ 
+ 	if (likely(skm->skm_avail)) {
+ 		/* Object available in CPU cache, use it */
+ 		obj = skm->skm_objs[--skm->skm_avail];
++		spin_unlock_irqrestore(&skm->skm_lock, irq_flags);
+ 	} else {
+-		obj = spl_cache_refill(skc, skm, flags);
++		obj = spl_cache_refill(skc, skm, flags, irq_flags);
+ 		if ((obj == NULL) && !(flags & KM_NOSLEEP))
+ 			goto restart;
+ 
+-		local_irq_enable();
+ 		goto ret;
+ 	}
+ 
+-	local_irq_enable();
+ 	ASSERT(obj);
+ 	ASSERT(IS_P2ALIGNED(obj, skc->skc_obj_align));
+ 
+@@ -1345,14 +1344,9 @@ spl_kmem_cache_free(spl_kmem_cache_t *skc, void *obj)
+ 
+ 	local_irq_save(flags);
+ 
+-	/*
+-	 * Safe to update per-cpu structure without lock, but
+-	 * no remote memory allocation tracking is being performed
+-	 * it is entirely possible to allocate an object from one
+-	 * CPU cache and return it to another.
+-	 */
+ 	skm = skc->skc_mag[smp_processor_id()];
+ 	ASSERT(skm->skm_magic == SKM_MAGIC);
++	spin_lock(&skm->skm_lock);
+ 
+ 	/*
+ 	 * Per-CPU cache full, flush it to make space for this object,
+@@ -1367,7 +1361,7 @@ spl_kmem_cache_free(spl_kmem_cache_t *skc, void *obj)
+ 	/* Available space in cache, use it */
+ 	skm->skm_objs[skm->skm_avail++] = obj;
+ 
+-	local_irq_restore(flags);
++	spin_unlock_irqrestore(&skm->skm_lock, flags);
+ 
+ 	if (do_reclaim)
+ 		spl_slab_reclaim(skc);
+@@ -1398,12 +1392,33 @@ spl_kmem_cache_reap_now(spl_kmem_cache_t *skc)
+ 	if (test_and_set_bit(KMC_BIT_REAPING, &skc->skc_flags))
+ 		goto out;
+ 
+-	/* Reclaim from the magazine and free all now empty slabs. */
+-	unsigned long irq_flags;
+-	local_irq_save(irq_flags);
+-	spl_kmem_magazine_t *skm = skc->skc_mag[smp_processor_id()];
+-	spl_cache_flush(skc, skm, skm->skm_avail);
+-	local_irq_restore(irq_flags);
++	int cpu;
++	for_each_possible_cpu(cpu) {
++		spl_kmem_magazine_t *skm = skc->skc_mag[cpu];
++		int remaining = skc->skc_mag_size;
++
++		while (remaining > 0 && READ_ONCE(skm->skm_avail) > 0) {
++			void *objs[32];
++			unsigned long irq_flags;
++			int n = 0;
++
++			spin_lock_irqsave(&skm->skm_lock, irq_flags);
++			while (n < (int)ARRAY_SIZE(objs) && remaining > 0 &&
++			    skm->skm_avail > 0) {
++				objs[n++] = skm->skm_objs[--skm->skm_avail];
++				remaining--;
++			}
++			spin_unlock_irqrestore(&skm->skm_lock, irq_flags);
++
++			if (n == 0)
++				break;
++
++			spin_lock(&skc->skc_lock);
++			for (int j = 0; j < n; j++)
++				spl_cache_shrink(skc, objs[j]);
++			spin_unlock(&skc->skc_lock);
++		}
++	}
+ 
+ 	spl_slab_reclaim(skc);
+ 	clear_bit_unlock(KMC_BIT_REAPING, &skc->skc_flags);
+-- 
+2.56.1
+

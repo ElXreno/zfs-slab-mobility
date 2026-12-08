@@ -28,7 +28,12 @@
       memorySize = memoryMB;
       inherit cores;
       diskSize = 4096;
-      emptyDiskImages = [ 8192 ];
+      emptyDiskImages = [
+        {
+          size = 8192;
+          driveConfig.driveExtraOpts.cache = "unsafe";
+        }
+      ];
     };
 
     boot = {
@@ -163,6 +168,4 @@
     )
   '';
 }).overrideTestDerivation
-  (_: {
-    allowSubstitutes = false;
-  })
+  ((import ./_vm.nix).ramTest { })
