@@ -9,43 +9,10 @@ let
     patch = patches.kernel.${name};
   };
 
-  zfsLinux73Patches =
-    map
-      (
-        { rev, hash }:
-        pkgs.fetchpatch {
-          url = "https://github.com/openzfs/zfs/commit/${rev}.patch";
-          inherit hash;
-        }
-      )
-      [
-        {
-          rev = "a0411f54d70623ef381069ce02228ea0178f012d";
-          hash = "sha256-Gtbj73mIlO1TyOLrDUNMBS2Uv9jS21JUJE5x0Zz1h80=";
-        }
-        {
-          rev = "a43998ce267dc5446ddc9b889ad0e66c5fd24b94";
-          hash = "sha256-14EJg8e04QMhl8T2cJgJG2RZjJsZfLcXNGXfCrivRd0=";
-        }
-        {
-          rev = "6cfcaca86117e4d4f7feeb48c03b66fdb607ef2f";
-          hash = "sha256-pn/rZdTzlSVNyEjWhQDeRUWW7jravAWiR79B4YiGmEs=";
-        }
-        {
-          rev = "e75711679e7b2bd8b81ed2b3622130b1741e727d";
-          hash = "sha256-4/MLbYQIV/SJEckUHLjh/jBWYhIRk9nU3lNfHRFUb2w=";
-        }
-        {
-          rev = "8e0cdae6fa7651c13efe3b94f1000204b9ea6943";
-          hash = "sha256-R31Jy6drV1XYueAKWN5IcProZlBItN1eNjSexsjpYsk=";
-        }
-      ];
-
   mkVariant =
     {
       largeFolioCompaction ? false,
       noReclaimAccount ? false,
-      noKswapdWake ? false,
       splReapAllCpus ? false,
       arcLru ? false,
       readahead ? false,
@@ -111,7 +78,6 @@ let
             patches.zfs.arclru
           else
             lib.optional noReclaimAccount patches.zfs.each.spl-no-reclaim-account
-            ++ lib.optional noKswapdWake patches.zfs.each.spl-no-kswapd-wake
             ++ lib.optional splReapAllCpus patches.zfs.each.spl-reap-all-cpus
         )
         ++ lib.optional (updatePagesGuard && !readahead) patches.zfs.each.update-pages-unfilled
@@ -133,17 +99,7 @@ let
         slabwho = if lts then null else final.callPackage ../packages/slabwho/package.nix { };
 
         zfs_2_4 = prev.zfs_2_4.overrideAttrs (old: {
-          patches =
-            (old.patches or [ ])
-            ++ lib.optionals (!lts && lib.hasPrefix "2.4.4" prev.zfs_2_4.version) zfsLinux73Patches
-            ++ zfsExtra;
-          postPatch =
-            if !lts && lib.hasPrefix "2.4.4" prev.zfs_2_4.version then
-              builtins.replaceStrings [ "Linux-Maximum: *7\\.2$" ] [ "Linux-Maximum: *7\\.3$" ] (
-                old.postPatch or ""
-              )
-            else
-              (old.postPatch or "");
+          patches = (old.patches or [ ]) ++ zfsExtra;
           configureFlags = (old.configureFlags or [ ]) ++ lib.optional zfsDebug "--enable-debug";
         });
       }
@@ -154,14 +110,8 @@ in
 
   separation = mkVariant { noReclaimAccount = true; };
 
-  nokswapd = mkVariant {
-    noReclaimAccount = true;
-    noKswapdWake = true;
-  };
-
   splReap = mkVariant {
     noReclaimAccount = true;
-    noKswapdWake = true;
     splReapAllCpus = true;
   };
 

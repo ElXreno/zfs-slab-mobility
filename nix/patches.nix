@@ -4,7 +4,6 @@ let
 
   spl = [
     "spl-no-reclaim-account"
-    "spl-no-kswapd-wake"
     "spl-reap-all-cpus"
   ];
 

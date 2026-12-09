@@ -110,7 +110,6 @@ let
         mkSplReap
         collect
         runsFor
-        runsForSeeds
         ;
     })
     // (import ./suite-readahead.nix {

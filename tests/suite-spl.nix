@@ -3,7 +3,6 @@
   mkSplReap,
   collect,
   runsFor,
-  runsForSeeds,
 }:
 
 let
@@ -45,50 +44,6 @@ in
         from = "stock";
         to = "separation";
         atMost = 0.6;
-      }
-    ];
-  };
-
-  kvmem = mkCompare {
-    name = "kvmem";
-    phase = "reread";
-    order = [
-      "separation"
-      "nokswapd"
-    ];
-    runs =
-      let
-        bigRecords = {
-          recordSize = "1m";
-          compression = "zstd-3";
-          fileSize = 1048576;
-          files = 6000;
-          cores = 4;
-          readJobs = 32;
-          burstJobs = 512;
-        };
-      in
-      {
-        separation = runsForSeeds [ 1 2 3 4 5 ] bigRecords "separation";
-        nokswapd = runsForSeeds [ 1 2 3 4 5 ] bigRecords "nokswapd";
-      };
-    expect = [
-      {
-        metric = "kswapd_scan";
-        from = "separation";
-        to = "nokswapd";
-        atMost = 0.5;
-        floor = 250;
-        skipNoSignal = true;
-      }
-      {
-        metric = "arc_size";
-        from = "separation";
-        to = "nokswapd";
-        atLeast = 1.05;
-        gate = "kswapd_scan";
-        floor = 250;
-        skipNoSignal = true;
       }
     ];
   };

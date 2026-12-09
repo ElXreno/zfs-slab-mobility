@@ -1,4 +1,4 @@
-From 9336dcbe8573a89a4abbc73a47107be951f2014b Mon Sep 17 00:00:00 2001
+From c13fc8ddc5232f8894f11e21d6fe3fdea018614f Mon Sep 17 00:00:00 2001
 From: ElXreno <elxreno@gmail.com>
 Date: Sun, 16 Aug 2026 04:55:24 +0300
 Subject: [PATCH] spl: stop grouping the slab caches with the data they
@@ -24,12 +24,12 @@ lost is the MemAvailable estimate, which counts about half of this memory,
  1 file changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/module/os/linux/spl/spl-kmem-cache.c b/module/os/linux/spl/spl-kmem-cache.c
-index 6d496e6..cea22f0 100644
+index 7e6a6f5082..16e84310a1 100644
 --- a/module/os/linux/spl/spl-kmem-cache.c
 +++ b/module/os/linux/spl/spl-kmem-cache.c
-@@ -781,8 +781,12 @@ spl_kmem_cache_create(const char *name, size_t size, size_t align,
- 		if (size > spl_kmem_cache_slab_limit)
- 			goto out;
+@@ -791,8 +791,12 @@ spl_kmem_cache_create(const char *name, size_t size, size_t align,
+ 	} else {
+ 		unsigned long slabflags = 0;
  
 -		if (skc->skc_flags & KMC_RECLAIMABLE)
 -			slabflags |= SLAB_RECLAIM_ACCOUNT;
@@ -43,5 +43,5 @@ index 6d496e6..cea22f0 100644
  		skc->skc_linux_cache = kmem_cache_create_usercopy(
  		    skc->skc_name, size, align, slabflags, 0, size, NULL);
 -- 
-2.55.0
+2.56.1
 

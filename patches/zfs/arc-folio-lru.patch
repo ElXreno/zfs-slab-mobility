@@ -1,4 +1,4 @@
-From ff6eda008df904aad53eb2eb830def31ab945308 Mon Sep 17 00:00:00 2001
+From 005ad9eb63348ffcfbcfe1d92e053bc8bde4e9f1 Mon Sep 17 00:00:00 2001
 From: ElXreno <elxreno@gmail.com>
 Date: Tue, 8 Dec 2026 01:18:16 +0300
 Subject: [PATCH] abd: keep clean ARC buffers as folios in the Linux page cache
@@ -50,7 +50,7 @@ CDDL-compatible EXPORT_SYMBOL primitives across Linux 6.12 LTS and 7.3:
 
 diff --git a/config/kernel-arc-lru.m4 b/config/kernel-arc-lru.m4
 new file mode 100644
-index 0000000..44a9e2d
+index 0000000000..44a9e2d70f
 --- /dev/null
 +++ b/config/kernel-arc-lru.m4
 @@ -0,0 +1,151 @@
@@ -206,10 +206,10 @@ index 0000000..44a9e2d
 +	])
 +])
 diff --git a/config/kernel.m4 b/config/kernel.m4
-index 69b07ae..9c6a2e8 100644
+index a2189bea6e..4ea2fbae06 100644
 --- a/config/kernel.m4
 +++ b/config/kernel.m4
-@@ -122,6 +122,7 @@ AC_DEFUN([ZFS_AC_KERNEL_TEST_SRC], [
+@@ -123,6 +123,7 @@ AC_DEFUN([ZFS_AC_KERNEL_TEST_SRC], [
  	ZFS_AC_KERNEL_SRC_ADD_DISK
  	ZFS_AC_KERNEL_SRC_KTHREAD
  	ZFS_AC_KERNEL_SRC_ZERO_PAGE
@@ -217,7 +217,7 @@ index 69b07ae..9c6a2e8 100644
  	ZFS_AC_KERNEL_SRC_IDMAP_MNT_API
  	ZFS_AC_KERNEL_SRC_IDMAP_NO_USERNS
  	ZFS_AC_KERNEL_SRC_IATTR_VFSID
-@@ -247,6 +248,7 @@ AC_DEFUN([ZFS_AC_KERNEL_TEST_RESULT], [
+@@ -249,6 +250,7 @@ AC_DEFUN([ZFS_AC_KERNEL_TEST_RESULT], [
  	ZFS_AC_KERNEL_ADD_DISK
  	ZFS_AC_KERNEL_KTHREAD
  	ZFS_AC_KERNEL_ZERO_PAGE
@@ -226,7 +226,7 @@ index 69b07ae..9c6a2e8 100644
  	ZFS_AC_KERNEL_IDMAP_NO_USERNS
  	ZFS_AC_KERNEL_IATTR_VFSID
 diff --git a/include/os/linux/zfs/sys/abd_os.h b/include/os/linux/zfs/sys/abd_os.h
-index e214012..2def082 100644
+index e214012ba9..2def082c77 100644
 --- a/include/os/linux/zfs/sys/abd_os.h
 +++ b/include/os/linux/zfs/sys/abd_os.h
 @@ -32,11 +32,15 @@ extern "C" {
@@ -258,7 +258,7 @@ index e214012..2def082 100644
  }
  #endif
 diff --git a/include/sys/abd.h b/include/sys/abd.h
-index 41cdb26..1ce3480 100644
+index 41cdb26154..1ce34800e7 100644
 --- a/include/sys/abd.h
 +++ b/include/sys/abd.h
 @@ -31,6 +31,14 @@
@@ -298,7 +298,7 @@ index 41cdb26..1ce3480 100644
  /*
   * Conversion to and from a normal buffer
 diff --git a/include/sys/abd_impl.h b/include/sys/abd_impl.h
-index 6cf0984..4597588 100644
+index 6cf09849dd..4597588225 100644
 --- a/include/sys/abd_impl.h
 +++ b/include/sys/abd_impl.h
 @@ -44,6 +44,7 @@ typedef enum abd_stats_op {
@@ -320,7 +320,7 @@ index 6cf0984..4597588 100644
  
  extern abd_t *abd_zero_scatter;
 diff --git a/include/sys/arc_impl.h b/include/sys/arc_impl.h
-index fc81231..0531e38 100644
+index fc81231bfa..0531e38b12 100644
 --- a/include/sys/arc_impl.h
 +++ b/include/sys/arc_impl.h
 @@ -577,6 +577,11 @@ typedef struct arc_stats {
@@ -348,7 +348,7 @@ index fc81231..0531e38 100644
  	wmsum_t arcstat_hash_collisions;
  	wmsum_t arcstat_hash_chains;
 diff --git a/include/sys/multilist.h b/include/sys/multilist.h
-index 2ffdcf8..c859a87 100644
+index 2ffdcf8e9c..c859a87079 100644
 --- a/include/sys/multilist.h
 +++ b/include/sys/multilist.h
 @@ -86,6 +86,7 @@ unsigned int multilist_get_random_index(multilist_t *);
@@ -360,7 +360,7 @@ index 2ffdcf8..c859a87 100644
  
  void multilist_sublist_insert_head(multilist_sublist_t *, void *);
 diff --git a/lib/libzpool/abd_os.c b/lib/libzpool/abd_os.c
-index 8bd7a64..83ebae9 100644
+index 8bd7a64ab2..83ebae9a24 100644
 --- a/lib/libzpool/abd_os.c
 +++ b/lib/libzpool/abd_os.c
 @@ -365,6 +365,37 @@ abd_cache_reap_now(void)
@@ -402,7 +402,7 @@ index 8bd7a64..83ebae9 100644
   * Borrow a raw buffer from an ABD without copying the contents of the ABD
   * into the buffer. If the ABD is scattered, this will alloate a raw buffer
 diff --git a/module/os/freebsd/zfs/abd_os.c b/module/os/freebsd/zfs/abd_os.c
-index 4bf487c..afbbefe 100644
+index 4bf487cdc4..afbbefe322 100644
 --- a/module/os/freebsd/zfs/abd_os.c
 +++ b/module/os/freebsd/zfs/abd_os.c
 @@ -586,6 +586,37 @@ abd_cache_reap_now(void)
@@ -444,7 +444,7 @@ index 4bf487c..afbbefe 100644
   * Borrow a raw buffer from an ABD without copying the contents of the ABD
   * into the buffer. If the ABD is scattered, this will alloate a raw buffer
 diff --git a/module/os/linux/zfs/abd_os.c b/module/os/linux/zfs/abd_os.c
-index 8ecdb25..5a847f7 100644
+index 817c5552d9..7c60b1141a 100644
 --- a/module/os/linux/zfs/abd_os.c
 +++ b/module/os/linux/zfs/abd_os.c
 @@ -64,6 +64,15 @@
@@ -1398,9 +1398,9 @@ index 8ecdb25..5a847f7 100644
 +		aiter->iter_folio = abd_sg_grab(aiter->iter_sg);
 +#endif
  		struct page *page = sg_page(aiter->iter_sg);
- 		if (PageHighMem(page)) {
+ 		if (zfs_kmap_partial()) {
  			page = nth_page(page, offset / PAGE_SIZE);
-@@ -956,6 +1804,10 @@ abd_iter_unmap(struct abd_iter *aiter)
+@@ -955,6 +1803,10 @@ abd_iter_unmap(struct abd_iter *aiter)
  
  		/* LINTED E_FUNC_SET_NOT_USED */
  		zfs_kunmap_local(aiter->iter_mapaddr - offset);
@@ -1411,7 +1411,7 @@ index 8ecdb25..5a847f7 100644
  	}
  
  	ASSERT3P(aiter->iter_mapaddr, !=, NULL);
-@@ -1131,9 +1983,24 @@ abd_return_buf_copy(abd_t *abd, void *buf, size_t n)
+@@ -1130,9 +1982,24 @@ abd_return_buf_copy(abd_t *abd, void *buf, size_t n)
  #define	ABD_ITER_PAGE_SIZE(page)	(PAGESIZE)
  #endif
  
@@ -1436,7 +1436,7 @@ index 8ecdb25..5a847f7 100644
  	if (abd_iter_at_end(aiter)) {
  		aiter->iter_page = NULL;
  		aiter->iter_page_doff = 0;
-@@ -1166,6 +2033,9 @@ abd_iter_page(struct abd_iter *aiter)
+@@ -1165,6 +2032,9 @@ abd_iter_page(struct abd_iter *aiter)
  		ASSERT(!abd_is_gang(aiter->iter_abd));
  
  		/* current scatter page */
@@ -1446,7 +1446,7 @@ index 8ecdb25..5a847f7 100644
  		page = nth_page(sg_page(aiter->iter_sg),
  		    aiter->iter_offset >> PAGE_SHIFT);
  
-@@ -1222,3 +2092,8 @@ MODULE_PARM_DESC(zfs_abd_scatter_min_size,
+@@ -1221,3 +2091,8 @@ MODULE_PARM_DESC(zfs_abd_scatter_min_size,
  module_param(zfs_abd_scatter_max_order, uint, 0644);
  MODULE_PARM_DESC(zfs_abd_scatter_max_order,
  	"Maximum order allocation used for a scatter ABD.");
@@ -1456,10 +1456,10 @@ index 8ecdb25..5a847f7 100644
 +	"Keep clean ARC buffers as folios in the Linux page cache.");
 +#endif
 diff --git a/module/os/linux/zfs/vdev_disk.c b/module/os/linux/zfs/vdev_disk.c
-index b00e74b..4255cf7 100644
+index 9f795c9196..99683a387f 100644
 --- a/module/os/linux/zfs/vdev_disk.c
 +++ b/module/os/linux/zfs/vdev_disk.c
-@@ -718,6 +718,9 @@ typedef struct {
+@@ -735,6 +735,9 @@ typedef struct {
  
  	abd_t		*vbio_abd;	/* abd carrying borrowed linear buf */
  
@@ -1469,7 +1469,7 @@ index b00e74b..4255cf7 100644
  	uint_t		vbio_max_segs;	/* max segs per bio */
  
  	uint_t		vbio_max_bytes;	/* max bytes per bio */
-@@ -737,6 +740,8 @@ vbio_alloc(zio_t *zio, struct block_device *bdev, int flags)
+@@ -754,6 +757,8 @@ vbio_alloc(zio_t *zio, struct block_device *bdev, int flags)
  	vbio->vbio_zio = zio;
  	vbio->vbio_bdev = bdev;
  	vbio->vbio_abd = NULL;
@@ -1478,7 +1478,7 @@ index b00e74b..4255cf7 100644
  	vbio->vbio_max_segs = vdev_bio_max_segs(bdev);
  	vbio->vbio_max_bytes = vdev_bio_max_bytes(bdev);
  	vbio->vbio_lbs_mask = ~(bdev_logical_block_size(bdev)-1);
-@@ -807,9 +812,18 @@ static int
+@@ -824,9 +829,18 @@ static int
  vbio_fill_cb(struct page *page, size_t off, size_t len, void *priv)
  {
  	vbio_t *vbio = priv;
@@ -1497,7 +1497,7 @@ index b00e74b..4255cf7 100644
  /* Create some BIOs, fill them with data and submit them */
  static void
  vbio_submit(vbio_t *vbio, abd_t *abd, uint64_t size)
-@@ -825,6 +839,8 @@ vbio_submit(vbio_t *vbio, abd_t *abd, uint64_t size)
+@@ -842,6 +856,8 @@ vbio_submit(vbio_t *vbio, abd_t *abd, uint64_t size)
  	struct blk_plug plug;
  	blk_start_plug(&plug);
  
@@ -1506,7 +1506,7 @@ index b00e74b..4255cf7 100644
  	(void) abd_iterate_page_func(abd, 0, size, vbio_fill_cb, vbio);
  	ASSERT(vbio->vbio_bio);
  
-@@ -1278,6 +1294,12 @@ vdev_disk_io_done(zio_t *zio)
+@@ -1295,6 +1311,12 @@ vdev_disk_io_done(zio_t *zio)
  		vbio_t *vbio = zio->io_bio;
  		zio->io_bio = NULL;
  
@@ -1520,7 +1520,7 @@ index b00e74b..4255cf7 100644
  		 * If we copied the ABD before issuing it, clean up and return
  		 * the copy to the ADB, with changes if appropriate.
 diff --git a/module/zfs/abd.c b/module/zfs/abd.c
-index 7ea07c4..4a6ce13 100644
+index 7ea07c4183..4a6ce1341a 100644
 --- a/module/zfs/abd.c
 +++ b/module/zfs/abd.c
 @@ -118,8 +118,10 @@ abd_verify(abd_t *abd)
@@ -1568,7 +1568,7 @@ index 7ea07c4..4a6ce13 100644
  	    abd_copy_off_cb, NULL);
  }
 diff --git a/module/zfs/arc.c b/module/zfs/arc.c
-index 34dad8b..28eb414 100644
+index 542401e9cf..6b7634c5d9 100644
 --- a/module/zfs/arc.c
 +++ b/module/zfs/arc.c
 @@ -532,6 +532,11 @@ arc_stats_t arc_stats = {
@@ -1583,7 +1583,7 @@ index 34dad8b..28eb414 100644
  	{ "hash_elements",		KSTAT_DATA_UINT64 },
  	{ "hash_elements_max",		KSTAT_DATA_UINT64 },
  	{ "hash_collisions",		KSTAT_DATA_UINT64 },
-@@ -2976,8 +2981,10 @@ arc_hdr_free_on_write(arc_buf_hdr_t *hdr, boolean_t free_rdata)
+@@ -2977,8 +2982,10 @@ arc_hdr_free_on_write(arc_buf_hdr_t *hdr, boolean_t free_rdata)
  	}
  
  	if (free_rdata) {
@@ -1594,7 +1594,7 @@ index 34dad8b..28eb414 100644
  		l2arc_free_abd_on_write(hdr->b_l1hdr.b_pabd, size, type);
  	}
  }
-@@ -3770,7 +3777,7 @@ arc_buf_destroy(arc_buf_t *buf, const void *tag)
+@@ -3790,7 +3797,7 @@ arc_buf_destroy(arc_buf_t *buf, const void *tag)
   * only the evicted headers size.
   */
  static int64_t
@@ -1603,7 +1603,7 @@ index 34dad8b..28eb414 100644
  {
  	arc_state_t *evicted_state, *state;
  	int64_t bytes_evicted = 0;
-@@ -3838,6 +3845,18 @@ arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted)
+@@ -3858,6 +3865,18 @@ arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted)
  		return (bytes_evicted);
  	}
  
@@ -1622,7 +1622,7 @@ index 34dad8b..28eb414 100644
  	if (HDR_HAS_L2HDR(hdr)) {
  		ARCSTAT_INCR(arcstat_evict_l2_cached, HDR_GET_LSIZE(hdr));
  	} else {
-@@ -3891,6 +3910,135 @@ arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted)
+@@ -3911,6 +3930,135 @@ arc_evict_hdr(arc_buf_hdr_t *hdr, uint64_t *real_evicted)
  	return (bytes_evicted);
  }
  
@@ -1758,7 +1758,7 @@ index 34dad8b..28eb414 100644
  static void
  arc_set_need_free(void)
  {
-@@ -3970,7 +4118,8 @@ arc_evict_state_impl(multilist_t *ml, int idx, arc_buf_hdr_t *marker,
+@@ -3990,7 +4138,8 @@ arc_evict_state_impl(multilist_t *ml, int idx, arc_buf_hdr_t *marker,
  
  		if (mutex_tryenter(hash_lock)) {
  			uint64_t revicted;
@@ -1768,7 +1768,7 @@ index 34dad8b..28eb414 100644
  			mutex_exit(hash_lock);
  
  			bytes_evicted += evicted;
-@@ -5344,6 +5493,13 @@ arc_access(arc_buf_hdr_t *hdr, arc_flags_t arc_flags, boolean_t hit)
+@@ -5364,6 +5513,13 @@ arc_access(arc_buf_hdr_t *hdr, arc_flags_t arc_flags, boolean_t hit)
  	ASSERT(MUTEX_HELD(HDR_LOCK(hdr)));
  	ASSERT(HDR_HAS_L1HDR(hdr));
  
@@ -1782,7 +1782,7 @@ index 34dad8b..28eb414 100644
  	/*
  	 * Update buffer prefetch status.
  	 */
-@@ -5751,8 +5907,11 @@ arc_read_done(zio_t *zio)
+@@ -5790,8 +5946,11 @@ arc_read_done(zio_t *zio)
  	arc_hdr_clear_flags(hdr, ARC_FLAG_IO_IN_PROGRESS);
  	(void) remove_reference(hdr, hdr);
  
@@ -1795,15 +1795,15 @@ index 34dad8b..28eb414 100644
  
  	/* execute each callback and free its structure */
  	while ((acb = callback_list) != NULL) {
-@@ -7028,6 +7187,7 @@ arc_write_done(zio_t *zio)
- 		/* if it's not anon, we are doing a scrub */
- 		if (exists == NULL && hdr->b_l1hdr.b_state == arc_anon)
+@@ -7102,6 +7261,7 @@ arc_write_done(zio_t *zio)
  			arc_access(hdr, 0, B_FALSE);
+ 		arc_hdr_clear_flags(hdr, ARC_FLAG_IO_IN_PROGRESS);
+ 		VERIFY3S(remove_reference(hdr, hdr), >, 0);
 +		arc_hdr_lru_join(hdr);
  		mutex_exit(hash_lock);
  	} else {
  		arc_hdr_clear_flags(hdr, ARC_FLAG_IO_IN_PROGRESS);
-@@ -7315,6 +7475,16 @@ arc_kstat_update(kstat_t *ksp, int rw)
+@@ -7389,6 +7549,16 @@ arc_kstat_update(kstat_t *ksp, int rw)
  	    wmsum_value(&arc_sums.arcstat_evict_l2_ineligible);
  	as->arcstat_evict_l2_skip.value.ui64 =
  	    wmsum_value(&arc_sums.arcstat_evict_l2_skip);
@@ -1820,7 +1820,7 @@ index 34dad8b..28eb414 100644
  	as->arcstat_hash_elements.value.ui64 =
  	    as->arcstat_hash_elements_max.value.ui64 =
  	    wmsum_value(&arc_sums.arcstat_hash_elements);
-@@ -7743,6 +7913,11 @@ arc_state_init(void)
+@@ -7817,6 +7987,11 @@ arc_state_init(void)
  	wmsum_init(&arc_sums.arcstat_evict_l2_eligible_mru, 0);
  	wmsum_init(&arc_sums.arcstat_evict_l2_ineligible, 0);
  	wmsum_init(&arc_sums.arcstat_evict_l2_skip, 0);
@@ -1832,7 +1832,7 @@ index 34dad8b..28eb414 100644
  	wmsum_init(&arc_sums.arcstat_hash_elements, 0);
  	wmsum_init(&arc_sums.arcstat_hash_collisions, 0);
  	wmsum_init(&arc_sums.arcstat_hash_chains, 0);
-@@ -7902,6 +8077,11 @@ arc_state_fini(void)
+@@ -7976,6 +8151,11 @@ arc_state_fini(void)
  	wmsum_fini(&arc_sums.arcstat_evict_l2_eligible_mru);
  	wmsum_fini(&arc_sums.arcstat_evict_l2_ineligible);
  	wmsum_fini(&arc_sums.arcstat_evict_l2_skip);
@@ -1845,7 +1845,7 @@ index 34dad8b..28eb414 100644
  	wmsum_fini(&arc_sums.arcstat_hash_collisions);
  	wmsum_fini(&arc_sums.arcstat_hash_chains);
 diff --git a/module/zfs/multilist.c b/module/zfs/multilist.c
-index 46fb792..89a0c8e 100644
+index 46fb792693..89a0c8e27e 100644
 --- a/module/zfs/multilist.c
 +++ b/module/zfs/multilist.c
 @@ -304,6 +304,19 @@ multilist_sublist_lock_obj(multilist_t *ml, void *obj)

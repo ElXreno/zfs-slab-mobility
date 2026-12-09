@@ -29,8 +29,6 @@ unmodified Linux 6.12 LTS and Linux 7.3 kernels:
 
 - `spl-no-reclaim-account.patch` removes `SLAB_RECLAIM_ACCOUNT` from SPL slab
   caches so metadata slabs stop mixing with data chunks.
-- `spl-no-kswapd-wake.patch` clears `__GFP_KSWAPD_RECLAIM` on SPL vmalloc slab
-  growth so growing a `zio_buf_comb_*` cache does not wake kswapd to shrink ARC.
 - `spl-reap-all-cpus.patch` adds a per-magazine spinlock and drains all possible
   CPUs' magazines in bounded stack batches during `spl_kmem_cache_reap_now()`.
 - `arc-folio-lru.patch` keeps clean scatter ARC buffers as movable page-cache

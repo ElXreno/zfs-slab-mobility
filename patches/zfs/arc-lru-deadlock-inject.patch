@@ -1,4 +1,4 @@
-From 73ab8842338a79188be99f1401cbc50ce6ae4fce Mon Sep 17 00:00:00 2001
+From 669cc3fd157719212d1ecce8eff9702c88af2a1d Mon Sep 17 00:00:00 2001
 From: ElXreno <elxreno@gmail.com>
 Date: Tue, 8 Dec 2026 01:18:58 +0300
 Subject: [PATCH] abd: hold a chunk of the other buffer across reclaim, for
@@ -11,7 +11,7 @@ Subject: [PATCH] abd: hold a chunk of the other buffer across reclaim, for
  3 files changed, 69 insertions(+)
 
 diff --git a/include/os/linux/zfs/sys/abd_os.h b/include/os/linux/zfs/sys/abd_os.h
-index 2def082..b5ed654 100644
+index 2def082c77..b5ed654607 100644
 --- a/include/os/linux/zfs/sys/abd_os.h
 +++ b/include/os/linux/zfs/sys/abd_os.h
 @@ -58,6 +58,10 @@ struct abd *abd_alloc_from_pages(struct page **, unsigned long, uint64_t);
@@ -26,7 +26,7 @@ index 2def082..b5ed654 100644
  
  #ifdef __cplusplus
 diff --git a/module/os/linux/zfs/abd_os.c b/module/os/linux/zfs/abd_os.c
-index 5a847f7..f098ef2 100644
+index 7c60b1141a..e86b261700 100644
 --- a/module/os/linux/zfs/abd_os.c
 +++ b/module/os/linux/zfs/abd_os.c
 @@ -648,6 +648,37 @@ abd_lru_drop_page(struct page *page)
@@ -68,10 +68,10 @@ index 5a847f7..f098ef2 100644
  abd_lru_unlock_siblings(abd_t *abd, struct folio *keep, int n)
  {
 diff --git a/module/zfs/arc.c b/module/zfs/arc.c
-index 28eb414..4fbfdbe 100644
+index 6b7634c5d9..ec4dbbf108 100644
 --- a/module/zfs/arc.c
 +++ b/module/zfs/arc.c
-@@ -4019,9 +4019,38 @@ out:
+@@ -4039,9 +4039,38 @@ out:
  	return (evicted != 0);
  }
  
@@ -110,7 +110,7 @@ index 28eb414..4fbfdbe 100644
  };
  
  static void
-@@ -11498,3 +11527,8 @@ ZFS_MODULE_PARAM(zfs_arc, zfs_arc_, prune_task_threads, INT, ZMOD_RW,
+@@ -11581,3 +11610,8 @@ ZFS_MODULE_PARAM(zfs_arc, zfs_arc_, prune_task_threads, INT, ZMOD_RW,
  
  ZFS_MODULE_PARAM(zfs_arc, zfs_arc_, evict_threads, UINT, ZMOD_RD,
  	"Number of threads to use for ARC eviction.");
