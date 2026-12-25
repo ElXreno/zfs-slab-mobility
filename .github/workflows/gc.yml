@@ -35,15 +35,6 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: actions/checkout@v6
-      - uses: cachix/install-nix-action@v31.11.1
-
-      # Collection needs the cache API tokens, and those are visible only to a
-      # JavaScript action, which is why the binary is reached through the
-      # action rather than run on its own.
-      - uses: Mic92/hestia@v3
-
-      - name: Run garbage collection
-        run: '"$HESTIA_BIN" gc ${{ inputs.dry-run && ''--dry-run'' || '''' }}'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - uses: Mic92/hestia/gc@v3
+        with:
+          dry-run: ${{ inputs.dry-run }}

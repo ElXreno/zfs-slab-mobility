@@ -98,10 +98,7 @@ jobs:
           wait-manifest-version: ${{ needs.eval.outputs.manifest-version }}
 
       - name: Prefetch drv closure
-        run: |
-          hashes=$(printf '%s\n' ${{ matrix.installables }} |
-            awk -F/ '{printf "%s%s", (NR > 1 ? "," : ""), substr($NF, 1, 32)}')
-          curl -fsS "http://$HESTIA_LISTEN/closure/$hashes" | nix-store --import
+        run: '"$HESTIA_BIN" prefetch ${{ matrix.installables }}'
 
       # -j1 is not optional: a comparison is six guests of six gigabytes each,
       # and nix will happily start several at once.
